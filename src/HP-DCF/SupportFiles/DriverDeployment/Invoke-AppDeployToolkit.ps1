@@ -97,7 +97,7 @@ $adtSession = @{
     AppSuccessExitCodes = @(0, 256)
     AppRebootExitCodes = @(1641, 3010)
     AppProcessesToClose = @()  # Example: @('excel', @{ Name = 'winword'; Description = 'Microsoft Word' })
-    AppScriptVersion = '1.0.0'
+    AppScriptVersion = '__DRIVER_DEPLOYER_VERSION__'
     AppScriptDate = '2026-08-22'
     AppScriptAuthor = 'Zoltan Elias'
     RequireAdmin = $true
@@ -120,8 +120,15 @@ $script:FinalExitCode = $null
 
 # HP-DCF DriverDeployment contract.
 $HPDCFDeploymentSPList = 'C:\HPIA\IAReport\Deployment\Deployment.splist.txt'
+$HPDCFDeploymentRequestFile = 'C:\HPIA\IAReport\Deployment\Deployment.request.json'
+$HPDCFDeploymentRetryStateFile = 'C:\HPIA\IAReport\Deployment\Deployment.retry.json'
 $HPDCFHPIAExe = 'C:\HPIA\HP Image Assistant\HPImageAssistant.exe'
 $HPDCFHPIAReportFolder = 'C:\HPIA\IAReport'
+$HPDCFDeploymentHPIAMutexName = 'Global\HPDriverComplianceFramework-HPIA'
+$HPDCFDeploymentTimeoutMinutes = 90
+$HPDCFMaximumDeploymentAttempts = 3
+$HPDCFDeploymentTimeout = [System.TimeSpan]::FromMinutes($HPDCFDeploymentTimeoutMinutes)
+$HPDCFDeploymentMutexWaitTimeout = [System.TimeSpan]::FromMinutes($HPDCFDeploymentTimeoutMinutes)
 
 function Set-HPDCFDeploymentCompletedState
 {
@@ -233,6 +240,336 @@ function Remove-HPDCFDeploymentHandoffState
 }
 
 
+function Reset-HPDCFDeploymentRetryState
+{
+    [CmdletBinding()]
+    param
+    (
+        [Parameter(Mandatory)]
+        [string]$Reason
+    )
+
+    try
+    {
+        Reset-ADTDeferHistory
+        Write-ADTLogEntry -Message 'PSADT defer history reset before a later deployment retry.'
+    }
+    catch
+    {
+        Write-ADTLogEntry `
+            -Message "Unable to reset PSADT defer history after $Reason`: $($_.Exception.Message)" `
+            -Severity 2
+    }
+
+    try
+    {
+        Remove-HPDCFDeploymentHandoffState -Reason $Reason
+    }
+    catch
+    {
+        Write-ADTLogEntry `
+            -Message "Unable to clear HP-DCF deployment handoff state after $Reason`: $($_.Exception.Message)" `
+            -Severity 2
+    }
+}
+
+
+function Get-HPDCFDeploymentAttemptState
+{
+    [CmdletBinding()]
+    param()
+
+    if (-not (Test-Path -LiteralPath $HPDCFDeploymentRetryStateFile -PathType Leaf))
+    {
+        return [PSCustomObject]@{
+            Valid = $true
+            SnapshotExecutionId = ''
+            AttemptCount = 0
+            Status = 'None'
+        }
+    }
+
+    try
+    {
+        $StoredState = Get-Content -LiteralPath $HPDCFDeploymentRetryStateFile -Raw -ErrorAction Stop |
+            ConvertFrom-Json -ErrorAction Stop
+
+        if (
+            $null -eq $StoredState.PSObject.Properties['SnapshotExecutionId'] -or
+            $null -eq $StoredState.PSObject.Properties['AttemptCount'] -or
+            $null -eq $StoredState.PSObject.Properties['Status']
+        )
+        {
+            throw 'Retry state is missing required fields.'
+        }
+
+        $StoredExecutionId = [string]$StoredState.SnapshotExecutionId
+        $StoredAttemptCount = 0
+        $AttemptCountIsValid = [int]::TryParse(
+            [string]$StoredState.AttemptCount,
+            [ref]$StoredAttemptCount
+        )
+        $StoredStatus = [string]$StoredState.Status
+
+        if (
+            [string]::IsNullOrWhiteSpace($StoredExecutionId) -or
+            -not $AttemptCountIsValid -or
+            $StoredAttemptCount -lt 1 -or
+            $StoredAttemptCount -gt 1000 -or
+            $StoredStatus -notin @('InProgress', 'Completed', 'TimedOut')
+        )
+        {
+            throw 'Retry state contains an invalid snapshot ID, attempt count, or status.'
+        }
+
+        return [PSCustomObject]@{
+            Valid = $true
+            SnapshotExecutionId = $StoredExecutionId
+            AttemptCount = $StoredAttemptCount
+            Status = [string]$StoredState.Status
+        }
+    }
+    catch
+    {
+        Write-ADTLogEntry `
+            -Message "Unable to read valid HP-DCF deployment retry state: $($_.Exception.Message)" `
+            -Severity 3
+
+        return [PSCustomObject]@{
+            Valid = $false
+            SnapshotExecutionId = ''
+            AttemptCount = 0
+            Status = 'Invalid'
+        }
+    }
+}
+
+
+function Save-HPDCFDeploymentAttemptState
+{
+    [CmdletBinding()]
+    param
+    (
+        [Parameter(Mandatory)]
+        [PSCustomObject]$State
+    )
+
+    $RetryStateFolder = Split-Path -Path $HPDCFDeploymentRetryStateFile -Parent
+    if (-not (Test-Path -LiteralPath $RetryStateFolder -PathType Container))
+    {
+        New-Item -Path $RetryStateFolder -ItemType Directory -Force -ErrorAction Stop | Out-Null
+    }
+
+    $TemporaryRetryStateFile = "$HPDCFDeploymentRetryStateFile.tmp"
+    $RetryStateJson = ConvertTo-Json -InputObject $State -Depth 4
+    Set-Content `
+        -LiteralPath $TemporaryRetryStateFile `
+        -Value $RetryStateJson `
+        -Encoding UTF8 `
+        -ErrorAction Stop
+
+    Move-Item `
+        -LiteralPath $TemporaryRetryStateFile `
+        -Destination $HPDCFDeploymentRetryStateFile `
+        -Force `
+        -ErrorAction Stop
+}
+
+
+function Register-HPDCFDeploymentAttempt
+{
+    [CmdletBinding()]
+    param()
+
+    if (-not (Test-Path -LiteralPath $HPDCFDeploymentRequestFile -PathType Leaf))
+    {
+        throw "Deployment request file is missing: [$HPDCFDeploymentRequestFile]. Refusing to start HPIA without a snapshot identity."
+    }
+
+    $DeploymentRequest = Get-Content -LiteralPath $HPDCFDeploymentRequestFile -Raw -ErrorAction Stop |
+        ConvertFrom-Json -ErrorAction Stop
+    $TargetSnapshotExecutionId = [string]$DeploymentRequest.SnapshotExecutionId
+    if ([string]::IsNullOrWhiteSpace($TargetSnapshotExecutionId))
+    {
+        throw 'Deployment request does not contain a snapshot execution ID. Refusing to start HPIA.'
+    }
+
+    $ForceRunOverride = ([string]$DeploymentRequest.Mode -eq 'ForceRun')
+    $StoredState = Get-HPDCFDeploymentAttemptState
+    $Decision = Get-HPDCFDeploymentRetryDecision `
+        -SnapshotExecutionId $TargetSnapshotExecutionId `
+        -RetrySnapshotExecutionId $StoredState.SnapshotExecutionId `
+        -AttemptCount $StoredState.AttemptCount `
+        -RetryStateValid $StoredState.Valid `
+        -ForceRun $ForceRunOverride `
+        -MaximumAttempts $HPDCFMaximumDeploymentAttempts
+
+    if (-not $Decision.Allowed)
+    {
+        Write-ADTLogEntry `
+            -Message "DriverDeployment was blocked before HPIA launch. Snapshot [$TargetSnapshotExecutionId], decision [$($Decision.Reason)], attempts [$($Decision.AttemptCount)] of [$HPDCFMaximumDeploymentAttempts]." `
+            -Severity 3
+        throw "Automatic DriverDeployment is blocked for snapshot [$TargetSnapshotExecutionId]: $($Decision.Reason)."
+    }
+
+    if (-not $StoredState.Valid -and $ForceRunOverride)
+    {
+        Write-ADTLogEntry `
+            -Message 'ForceRun is replacing an unreadable deployment retry state with a fresh snapshot-specific record.' `
+            -Severity 2
+    }
+
+    $AttemptState = [PSCustomObject]@{
+        SnapshotExecutionId = $TargetSnapshotExecutionId
+        AttemptCount = $Decision.NextAttemptNumber
+        Status = 'InProgress'
+        LastAttemptAt = [datetime]::UtcNow.ToString('o')
+        LastExitCode = $null
+    }
+
+    Save-HPDCFDeploymentAttemptState -State $AttemptState
+    Write-ADTLogEntry `
+        -Message "Registered DriverDeployment attempt [$($AttemptState.AttemptCount)] of [$HPDCFMaximumDeploymentAttempts] for snapshot [$TargetSnapshotExecutionId]." `
+        -Severity 1
+
+    return $AttemptState
+}
+
+
+function Set-HPDCFDeploymentAttemptResult
+{
+    [CmdletBinding()]
+    param
+    (
+        [Parameter(Mandatory)]
+        [PSCustomObject]$AttemptState,
+
+        [Parameter(Mandatory)]
+        [ValidateSet('Completed', 'TimedOut')]
+        [string]$Status,
+
+        [Nullable[int]]$ExitCode
+    )
+
+    $StoredState = Get-HPDCFDeploymentAttemptState
+    if (
+        -not $StoredState.Valid -or
+        $StoredState.SnapshotExecutionId -ne $AttemptState.SnapshotExecutionId -or
+        $StoredState.AttemptCount -ne $AttemptState.AttemptCount
+    )
+    {
+        Write-ADTLogEntry `
+            -Message "Could not update deployment attempt result because the persistent state no longer matches attempt [$($AttemptState.AttemptCount)] for snapshot [$($AttemptState.SnapshotExecutionId)]." `
+            -Severity 2
+        return
+    }
+
+    $UpdatedState = [PSCustomObject]@{
+        SnapshotExecutionId = $AttemptState.SnapshotExecutionId
+        AttemptCount = $AttemptState.AttemptCount
+        Status = $Status
+        LastAttemptAt = $AttemptState.LastAttemptAt
+        LastUpdatedAt = [datetime]::UtcNow.ToString('o')
+        LastExitCode = if ($null -ne $ExitCode) { [int]$ExitCode } else { $null }
+    }
+
+    Save-HPDCFDeploymentAttemptState -State $UpdatedState
+    Write-ADTLogEntry `
+        -Message "Deployment attempt [$($AttemptState.AttemptCount)] for snapshot [$($AttemptState.SnapshotExecutionId)] recorded status [$Status]$(if ($null -ne $ExitCode) { " and HPIA exit code [$ExitCode]" })." `
+        -Severity 1
+}
+
+
+function Write-HPDCFDeploymentTimeoutDiagnostics
+{
+    [CmdletBinding()]
+    param
+    (
+        [Parameter(Mandatory)]
+        [PSCustomObject]$AttemptState,
+
+        [Parameter(Mandatory)]
+        [datetime]$HPIAStartedAt
+    )
+
+    Write-ADTLogEntry `
+        -Message "HPIA timeout diagnostics: snapshot [$($AttemptState.SnapshotExecutionId)], attempt [$($AttemptState.AttemptCount)] of [$HPDCFMaximumDeploymentAttempts]. The current SoftPaq may not be identifiable from available HPIA output." `
+        -Severity 2
+
+    try
+    {
+        if (Test-Path -LiteralPath $HPDCFDeploymentSPList -PathType Leaf)
+        {
+            $SoftPaqIds = @(
+                Get-Content -LiteralPath $HPDCFDeploymentSPList -ErrorAction Stop |
+                    Where-Object { -not [string]::IsNullOrWhiteSpace($_) }
+            )
+            Write-ADTLogEntry -Message "Timed-out deployment SPList contains [$($SoftPaqIds.Count)] SoftPaq ID(s): [$($SoftPaqIds -join ', ')]" -Severity 2
+        }
+        else
+        {
+            Write-ADTLogEntry -Message "Timed-out deployment SPList was not found: [$HPDCFDeploymentSPList]" -Severity 2
+        }
+    }
+    catch
+    {
+        Write-ADTLogEntry -Message "Unable to read the timed-out deployment SPList: $($_.Exception.Message)" -Severity 2
+    }
+
+    try
+    {
+        $RecentHPIALogs = @(
+            Get-ChildItem `
+                -LiteralPath $HPDCFDeploymentReportFolder `
+                -Filter '*.log' `
+                -File `
+                -Recurse `
+                -ErrorAction Stop |
+                Where-Object {
+                    $_.Name -match '(?i)HPIA|Image.?Assistant' -and
+                    $_.LastWriteTimeUtc -ge $HPIAStartedAt.ToUniversalTime().AddMinutes(-2)
+                } |
+                Sort-Object -Property LastWriteTimeUtc -Descending |
+                Select-Object -First 1
+        )
+
+        if ($RecentHPIALogs.Count -eq 0)
+        {
+            Write-ADTLogEntry -Message "No recent HPIA debug log was found under [$HPDCFDeploymentReportFolder]." -Severity 2
+            return
+        }
+
+        $RecentHPIALog = $RecentHPIALogs[0]
+        $RecentHPIALogLines = @(Get-Content -LiteralPath $RecentHPIALog.FullName -Tail 40 -ErrorAction Stop)
+        $PotentialSoftPaqIdMatches = @(
+            foreach ($HPIALogLine in $RecentHPIALogLines)
+            {
+                if ($HPIALogLine -match '(?i)\b(?:sp|softpaq)\s*[-:#]?\s*(?:sp)?(\d{5,8})\b')
+                {
+                    $Matches[1]
+                }
+            }
+        )
+        $PotentialSoftPaqIds = @($PotentialSoftPaqIdMatches | Sort-Object -Unique)
+
+        if ($PotentialSoftPaqIds.Count -gt 0)
+        {
+            Write-ADTLogEntry -Message "Potential SoftPaq IDs mentioned in the recent HPIA log (best effort): [$($PotentialSoftPaqIds -join ', ')]" -Severity 2
+        }
+
+        Write-ADTLogEntry -Message "Last 40 lines from recent HPIA log [$($RecentHPIALog.FullName)]:" -Severity 2
+        foreach ($HPIALogLine in $RecentHPIALogLines)
+        {
+            Write-ADTLogEntry -Message "HPIA: $HPIALogLine" -Severity 2
+        }
+    }
+    catch
+    {
+        Write-ADTLogEntry -Message "Unable to read a recent HPIA debug log: $($_.Exception.Message)" -Severity 2
+    }
+}
+
+
 function Install-ADTDeployment
 {
     [CmdletBinding()]
@@ -295,9 +632,8 @@ function Install-ADTDeployment
         "/ReportFolder:`"$HPDCFHPIAReportFolder`""
     ) -join ' '
 
-    # HPIA codes 3020, 4098 and 4099 are intentionally passed through the
-    # PSADT process wrapper so DriverDeployment can classify and log them.
-    # Reboot codes remain on PSADT's native reboot path.
+    # The asynchronous PSADT path returns before native exit-code handling.
+    # DriverDeployment classifies the completed task result after its bounded wait.
     $HPIAHandledExitCodes = @(0, 256, 3020, 4098, 4099)
     $HPIARebootExitCodes = @($adtSession.AppRebootExitCodes)
 
@@ -306,12 +642,207 @@ function Install-ADTDeployment
     Write-ADTLogEntry -Message "HPIA handled exit codes: [$($HPIAHandledExitCodes -join ', ')]"
     Write-ADTLogEntry -Message "HPIA reboot exit codes: [$($HPIARebootExitCodes -join ', ')]"
 
-    $HPIAResult = Start-ADTProcess `
-        -FilePath $HPDCFHPIAExe `
-        -ArgumentList $HPIAArguments `
-        -SuccessExitCodes $HPIAHandledExitCodes `
-        -RebootExitCodes $HPIARebootExitCodes `
-        -PassThru
+    $HPDCFDeploymentHPIALifecycleModule = 'C:\HPIA\Automation\HPIALifecycle.psm1'
+    $HPDCFDeploymentStateManagementModule = 'C:\HPIA\Automation\HPDCFStateManagement.psm1'
+    Import-Module -Name $HPDCFDeploymentHPIALifecycleModule -ErrorAction Stop
+    Import-Module -Name $HPDCFDeploymentStateManagementModule -ErrorAction Stop
+
+    if (
+        -not (Get-Command -Name 'Stop-HPDCFProcessTree' -ErrorAction SilentlyContinue) -or
+        -not (Get-Command -Name 'Get-HPDCFProcessStartTime' -ErrorAction SilentlyContinue) -or
+        -not (Get-Command -Name 'Get-HPDCFDeploymentRetryDecision' -ErrorAction SilentlyContinue)
+    )
+    {
+        throw 'The installed HP-DCF shared modules do not support safe process-tree timeout handling and deployment retry limits. Update the HP-DCF framework before starting DriverDeployment.'
+    }
+
+    # Acquire after the user prompt so a deferred session does not hold HPIA execution ownership.
+    $HPDCFDeploymentHPIAMutex = $null
+    $HPDCFDeploymentHPIAMutexAcquired = $false
+
+    try
+    {
+        try
+        {
+            $HPDCFDeploymentHPIAMutex = New-Object System.Threading.Mutex(
+                $false,
+                $HPDCFDeploymentHPIAMutexName
+            )
+            $HPDCFDeploymentHPIAMutexAcquired =
+                $HPDCFDeploymentHPIAMutex.WaitOne($HPDCFDeploymentMutexWaitTimeout)
+        }
+        catch [System.Threading.AbandonedMutexException]
+        {
+            $HPDCFDeploymentHPIAMutexAcquired = $true
+            Write-ADTLogEntry `
+                -Message 'The shared HPIA execution mutex was abandoned by a previous process; DriverDeployment acquired it for recovery.' `
+                -Severity 2
+        }
+        catch
+        {
+            Write-ADTLogEntry `
+                -Message "Unable to acquire the shared HPIA execution mutex: $($_.Exception.Message). Clearing deployment state for a later retry." `
+                -Severity 3
+            Reset-HPDCFDeploymentRetryState -Reason 'HPIA-mutex-error'
+            throw
+        }
+
+        if (-not $HPDCFDeploymentHPIAMutexAcquired)
+        {
+            Write-ADTLogEntry `
+                -Message "Unable to acquire the shared HPIA execution mutex within [$HPDCFDeploymentTimeoutMinutes] minutes. Clearing deployment state for a later retry." `
+                -Severity 2
+            Reset-HPDCFDeploymentRetryState -Reason 'HPIA-mutex-timeout'
+            throw "The shared HPIA execution mutex was unavailable for [$HPDCFDeploymentTimeoutMinutes] minutes."
+        }
+
+        Write-ADTLogEntry -Message 'Acquired the shared HPIA execution mutex for DriverDeployment.'
+
+        try
+        {
+            $DeploymentAttemptState = Register-HPDCFDeploymentAttempt
+            $HPIAStartedAt = Get-Date
+            $HPIAExecution = Start-ADTProcess `
+                -FilePath $HPDCFHPIAExe `
+                -ArgumentList $HPIAArguments `
+                -WaitForChildProcesses `
+                -NoWait `
+                -PassThru
+
+            if ($HPIAExecution.Process -isnot [System.Diagnostics.Process])
+            {
+                throw 'PSADT did not return the HPIA process handle required for process-tree timeout handling.'
+            }
+
+            $HPIAProcessStartTime = Get-HPDCFProcessStartTime `
+                -Process $HPIAExecution.Process `
+                -LogAction {
+                    param($Message, $Level)
+                    $Severity = switch ($Level)
+                    {
+                        'ERROR'   { 3 }
+                        'WARNING' { 2 }
+                        default   { 0 }
+                    }
+                    Write-ADTLogEntry -Message $Message -Severity $Severity
+                }
+
+            if (-not $HPIAExecution.Task.Wait($HPDCFDeploymentTimeout))
+            {
+                Write-ADTLogEntry `
+                    -Message "HP Image Assistant deployment exceeded the [$HPDCFDeploymentTimeoutMinutes]-minute timeout. Terminating the HPIA process tree before retry-state cleanup." `
+                    -Severity 3
+
+                Write-HPDCFDeploymentTimeoutDiagnostics `
+                    -AttemptState $DeploymentAttemptState `
+                    -HPIAStartedAt $HPIAStartedAt
+
+                $StopProcessTreeParameters = @{
+                    Process = $HPIAExecution.Process
+                    LogAction = {
+                        param($Message, $Level)
+                        $Severity = switch ($Level)
+                        {
+                            'ERROR'   { 3 }
+                            'WARNING' { 2 }
+                            default   { 0 }
+                        }
+                        Write-ADTLogEntry -Message $Message -Severity $Severity
+                    }
+                }
+                if ($null -ne $HPIAProcessStartTime)
+                {
+                    $StopProcessTreeParameters.ProcessStartTime = $HPIAProcessStartTime
+                }
+                Stop-HPDCFProcessTree @StopProcessTreeParameters
+
+                try
+                {
+                    $null = $HPIAExecution.Task.GetAwaiter().GetResult()
+                }
+                catch
+                {
+                    Write-ADTLogEntry `
+                        -Message "The PSADT HPIA task completed with an error after its process tree was stopped: $($_.Exception.Message)" `
+                        -Severity 2
+                }
+
+                try
+                {
+                    Set-HPDCFDeploymentAttemptResult `
+                        -AttemptState $DeploymentAttemptState `
+                        -Status 'TimedOut' `
+                        -ExitCode $null
+                }
+                catch
+                {
+                    Write-ADTLogEntry `
+                        -Message "Unable to record the timed-out deployment attempt result: $($_.Exception.Message)" `
+                        -Severity 2
+                }
+
+                throw [System.TimeoutException]::new(
+                    "HP Image Assistant deployment exceeded the [$HPDCFDeploymentTimeoutMinutes]-minute timeout."
+                )
+            }
+
+            $HPIAResult = $HPIAExecution.Task.GetAwaiter().GetResult()
+            try
+            {
+                Set-HPDCFDeploymentAttemptResult `
+                    -AttemptState $DeploymentAttemptState `
+                    -Status 'Completed' `
+                    -ExitCode ([int]$HPIAResult.ExitCode)
+            }
+            catch
+            {
+                Write-ADTLogEntry `
+                    -Message "Unable to record the completed deployment attempt result: $($_.Exception.Message)" `
+                    -Severity 2
+            }
+        }
+        catch
+        {
+            $HPIAProcessError = $_
+            $HPIAProcessTimedOut = (
+                $HPIAProcessError.Exception -is [System.TimeoutException] -or
+                $HPIAProcessError.Exception -is [System.OperationCanceledException] -or
+                $HPIAProcessError.FullyQualifiedErrorId -match 'ProcessExecutionTimedOut|ProcessExecutionCancelled'
+            )
+
+            if ($HPIAProcessTimedOut)
+            {
+                Write-ADTLogEntry `
+                    -Message 'The HPIA process tree was stopped. Resetting PSADT defer history and deployment handoff state for a later retry.' `
+                    -Severity 2
+                Reset-HPDCFDeploymentRetryState -Reason 'HPIA-timeout'
+            }
+
+            throw
+        }
+    }
+    finally
+    {
+        if ($HPDCFDeploymentHPIAMutexAcquired)
+        {
+            try
+            {
+                $null = $HPDCFDeploymentHPIAMutex.ReleaseMutex()
+                Write-ADTLogEntry -Message 'Released the shared HPIA execution mutex after DriverDeployment.'
+            }
+            catch
+            {
+                Write-ADTLogEntry `
+                    -Message "Unable to release the shared HPIA execution mutex: $($_.Exception.Message)" `
+                    -Severity 2
+            }
+        }
+
+        if ($null -ne $HPDCFDeploymentHPIAMutex)
+        {
+            $HPDCFDeploymentHPIAMutex.Dispose()
+        }
+    }
 
     $HPIAExitCode = [int]$HPIAResult.ExitCode
     Write-ADTLogEntry -Message "HP Image Assistant finished with exit code [$HPIAExitCode]."

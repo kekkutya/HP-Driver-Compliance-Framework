@@ -46,6 +46,11 @@
       - Normal and ForceRun do not bypass an existing Deployment.active ownership flag.
       - ForceAll ownership handling belongs to its dedicated direct-HPIA remediation path.
 
+    Retry limit:
+      - Normal and deferred snapshot-based execution may start HPIA up to three
+        times per snapshot. A new snapshot starts a new counter.
+      - An explicit ForceRun bypasses the automatic attempt limit.
+
     Ownership contract:
       - DriverDeployer creates Deployment.active immediately before PSADT
         launch.
@@ -101,6 +106,9 @@
       C:\HPIA\IAReport\Deployment\Deployment.splist.txt
       C:\HPIA\IAReport\Deployment\Deployment.active
 
+    Persistent deployment retry state:
+      C:\HPIA\IAReport\Deployment\Deployment.retry.json
+
     ForceAll transient state:
       C:\HPIA\IAReport\ForceAll\ForceAll.splist.txt
 
@@ -113,9 +121,12 @@
     DriverEvaluator owns evaluation snapshot retention, including the persistent
     .deployed completion marker. Deployment.active, Deployment.request.json and
     Deployment.splist.txt belong to the transient deployment handoff workflow.
+    Deployment.retry.json is retained across handoff and defer cleanup and tracks
+    the most recent snapshot's HPIA start count; selecting a new snapshot starts
+    a new count.
 
-    ForceAll.splist.txt is transient ForceAll execution state and is replaced by
-    a later ForceAll execution when deployable recommendations are available.
+    ForceAll.splist.txt is transient ForceAll execution state and is removed
+    after successful ForceAll processing.
 
 .NOTES
     ComponentVersion is injected by the release workflow.
@@ -134,6 +145,15 @@ $FrameworkName = "HP Driver Compliance Framework"
 $ScriptName = "DriverDeployer"
 $ComponentVersion = "__COMPONENT_VERSION__"
 
+$HPIALifecycleModulePath = Join-Path -Path $PSScriptRoot -ChildPath 'HPIALifecycle.psm1'
+$HPDCFLoggingModulePath = Join-Path -Path $PSScriptRoot -ChildPath 'HPDCFLogging.psm1'
+$HPDCFConfigurationModulePath = Join-Path -Path $PSScriptRoot -ChildPath 'HPDCFConfiguration.psm1'
+$HPDCFStateManagementModulePath = Join-Path -Path $PSScriptRoot -ChildPath 'HPDCFStateManagement.psm1'
+Import-Module -Name $HPIALifecycleModulePath -ErrorAction Stop
+Import-Module -Name $HPDCFLoggingModulePath -ErrorAction Stop
+Import-Module -Name $HPDCFConfigurationModulePath -ErrorAction Stop
+Import-Module -Name $HPDCFStateManagementModulePath -ErrorAction Stop
+
 $FrameworkRegistryPath = "HKLM:\SOFTWARE\HPDriverComplianceFramework"
 $ComponentRegistryPath = "$FrameworkRegistryPath\DriverDeployer"
 
@@ -144,6 +164,8 @@ $LogFile = Join-Path $IAReportFolder "$ScriptName-$env:COMPUTERNAME.log"
 $RequestFile = Join-Path $DeploymentFolder "Deployment.request.json"
 $DeploymentSPListFile = Join-Path $DeploymentFolder "Deployment.splist.txt"
 $ActiveFlagFile = Join-Path $DeploymentFolder "Deployment.active"
+$DeploymentRetryStateFile = Join-Path $DeploymentFolder "Deployment.retry.json"
+$MaximumDeploymentAttempts = 3
 $ForceAllFolder = Join-Path $IAReportFolder "ForceAll"
 $ForceAllSPListFile = Join-Path $ForceAllFolder "ForceAll.splist.txt"
 
@@ -165,6 +187,10 @@ $DeploymentArguments = "-DeploymentType Install -DeployMode Interactive"
 $HPIACommand = "C:\HPIA\HP Image Assistant\HPImageAssistant.exe"
 $HPIAForceAllPreflightArguments = '/Operation:Analyze /Category:Drivers,Software,Firmware,Accessories /Selection:All /InstallType:AutoInstallable /Action:List /Noninteractive /Debug /ReportFolder:"C:\HPIA\IAReport"'
 $HPIAForceAllInstallArguments = "/Operation:Analyze /Action:Install /SPList:`"$ForceAllSPListFile`" /AutoCleanup /Noninteractive /Debug /ReportFolder:`"$IAReportFolder`""
+$HPIATimeoutMinutes = 90
+$DeploymentActiveStaleAfterHours = 24
+$DeferredSnapshotRecoveryAfterHours = 24
+$HPIAExecutionMutexName = 'Global\HPDriverComplianceFramework-HPIA'
 $DriverDeploymentScript = "C:\HPIA\DriverDeployment\Invoke-AppDeployToolkit.ps1"
 $PSADTDeferHistoryPath = "HKLM:\SOFTWARE\PSAppDeployToolkit\DeferHistory"
 
@@ -175,367 +201,18 @@ $Outcome = "NoAction"
 $Reason = ""
 $SnapshotExecutionId = ""
 $EffectiveSoftPaqCount = 0
+$Mutex = $null
+$MutexAcquired = $false
 function Write-Log {
     param(
         [Parameter(Mandatory)][string]$Message,
         [ValidateSet("INFO","WARNING","ERROR")][string]$Level = "INFO"
     )
-    if (-not (Test-Path -LiteralPath $IAReportFolder)) {
-        New-Item -Path $IAReportFolder -ItemType Directory -Force | Out-Null
-    }
-    $line = "[{0}] [{1}] {2}" -f (Get-Date -Format "yyyy-MM-dd HH:mm:ss.fff"),$Level,$Message
-    Add-Content -LiteralPath $LogFile -Value $line -Encoding UTF8
+
+    Write-HPDCFLog -Path $LogFile -Message $Message -Level $Level
 }
 
-function Get-HPIABaseVersion
-{
-    [CmdletBinding()]
-    param
-    (
-        [Parameter(Mandatory)]
-        [string]$VersionString
-    )
-
-    if ($VersionString -match '^(\d+)\.(\d+)\.(\d+)')
-    {
-        return "$($Matches[1]).$($Matches[2]).$($Matches[3])"
-    }
-
-    throw "Unable to parse HP Image Assistant version: $VersionString"
-}
-
-function Invoke-HPIAInstallOrUpdate
-{
-    [CmdletBinding()]
-    param()
-
-    $DownloadPath = 'C:\HPIA'
-    $InstallPath = 'C:\HPIA\HP Image Assistant'
-    $StagingPath = 'C:\HPIA\HP Image Assistant.staging'
-    $BackupPath = 'C:\HPIA\HP Image Assistant.backup'
-
-    $HPIAExe = Join-Path -Path $InstallPath -ChildPath 'HPImageAssistant.exe'
-    $StagingHPIAExe = Join-Path -Path $StagingPath -ChildPath 'HPImageAssistant.exe'
-    $DownloadedSoftpaq = $null
-    $PreviousInstallationBackedUp = $false
-
-    try
-    {
-        Write-Log -Message 'Starting HP Image Assistant version check.'
-
-        foreach ($RequiredCommand in @(
-            'Get-HPImageAssistantUpdateInfo',
-            'Install-HPImageAssistant'
-        ))
-        {
-            if (-not (Get-Command -Name $RequiredCommand -ErrorAction SilentlyContinue))
-            {
-                throw "Required HP CMSL command is not available: $RequiredCommand"
-            }
-        }
-
-        $UpdateInfo = Get-HPImageAssistantUpdateInfo -ErrorAction Stop
-        $LatestVersion = $UpdateInfo.Version.ToString()
-
-        if ([string]::IsNullOrWhiteSpace($LatestVersion))
-        {
-            throw 'Get-HPImageAssistantUpdateInfo did not return a Version.'
-        }
-
-        $LatestBaseVersion = Get-HPIABaseVersion -VersionString $LatestVersion
-        Write-Log -Message "Latest HP Image Assistant version: [$LatestVersion]"
-
-        if (Test-Path -LiteralPath $StagingPath)
-        {
-            Write-Log -Message "Removing stale HP Image Assistant staging path: [$StagingPath]"
-            Remove-Item -LiteralPath $StagingPath -Recurse -Force -ErrorAction Stop
-        }
-
-        if (Test-Path -LiteralPath $BackupPath -PathType Container)
-        {
-            if (Test-Path -LiteralPath $HPIAExe -PathType Leaf)
-            {
-                Write-Log -Message "Removing stale HP Image Assistant backup because a valid active executable exists: [$BackupPath]"
-                Remove-Item -LiteralPath $BackupPath -Recurse -Force -ErrorAction Stop
-            }
-            elseif (-not (Test-Path -LiteralPath $InstallPath))
-            {
-                Write-Log -Message "Recovering HP Image Assistant from interrupted transaction backup: [$BackupPath]"
-                Move-Item -LiteralPath $BackupPath -Destination $InstallPath -ErrorAction Stop
-
-                if (-not (Test-Path -LiteralPath $HPIAExe -PathType Leaf))
-                {
-                    throw "HP Image Assistant recovery completed, but HPImageAssistant.exe was not found: $HPIAExe"
-                }
-
-                $RecoveredVersion =
-                    (Get-Item -LiteralPath $HPIAExe -ErrorAction Stop).VersionInfo.FileVersion
-
-                if ([string]::IsNullOrWhiteSpace($RecoveredVersion))
-                {
-                    throw 'Unable to read recovered HP Image Assistant version.'
-                }
-
-                Write-Log -Message "HP Image Assistant recovery succeeded. Restored version: [$RecoveredVersion]"
-            }
-            else
-            {
-                throw "HP Image Assistant transaction state is ambiguous. Active path exists without HPImageAssistant.exe while backup path also exists. Active: [$InstallPath]; backup: [$BackupPath]"
-            }
-        }
-
-        $InstallRequired = $true
-
-        if (Test-Path -LiteralPath $HPIAExe -PathType Leaf)
-        {
-            $HPIAFile = Get-Item -LiteralPath $HPIAExe -ErrorAction Stop
-            $InstalledVersion = $HPIAFile.VersionInfo.FileVersion
-
-            if ([string]::IsNullOrWhiteSpace($InstalledVersion))
-            {
-                throw 'Unable to read installed HP Image Assistant version.'
-            }
-
-            $InstalledBaseVersion = Get-HPIABaseVersion -VersionString $InstalledVersion
-            Write-Log -Message "Installed HP Image Assistant version: [$InstalledVersion]"
-
-            if ($InstalledBaseVersion -eq $LatestBaseVersion)
-            {
-                Write-Log -Message 'HP Image Assistant is already up to date.'
-                $InstallRequired = $false
-            }
-            else
-            {
-                Write-Log -Message "HP Image Assistant update required. Installed release: [$InstalledBaseVersion]; latest release: [$LatestBaseVersion]"
-            }
-        }
-        else
-        {
-            Write-Log -Message 'HP Image Assistant is not installed.' -Level 'WARNING'
-        }
-
-        if (-not $InstallRequired)
-        {
-            return
-        }
-
-        if (-not (Test-Path -LiteralPath $DownloadPath -PathType Container))
-        {
-            New-Item -Path $DownloadPath -ItemType Directory -Force -ErrorAction Stop | Out-Null
-            Write-Log -Message "Created HP Image Assistant download folder: [$DownloadPath]"
-        }
-
-        $StaleSoftpaqs =
-            Get-ChildItem -LiteralPath $DownloadPath -Filter 'hp-hpia-*.exe' -File -ErrorAction SilentlyContinue
-
-        foreach ($StaleSoftpaq in $StaleSoftpaqs)
-        {
-            Write-Log -Message "Removing stale HP Image Assistant SoftPaq: [$($StaleSoftpaq.FullName)]"
-            Remove-Item -LiteralPath $StaleSoftpaq.FullName -Force -ErrorAction Stop
-        }
-
-        Write-Log -Message "Downloading HP Image Assistant [$LatestVersion] to: [$DownloadPath]"
-
-        $DownloadParams = @{
-            DestinationPath = $DownloadPath
-            ErrorAction = 'Stop'
-        }
-
-        $DownloadOutput = Install-HPImageAssistant @DownloadParams 2>&1
-
-        foreach ($OutputLine in $DownloadOutput)
-        {
-            if ($null -ne $OutputLine -and -not [string]::IsNullOrWhiteSpace($OutputLine.ToString()))
-            {
-                Write-Log -Message "Install-HPImageAssistant: $($OutputLine.ToString())"
-            }
-        }
-
-        $ExpectedSoftpaq =
-            Join-Path -Path $DownloadPath -ChildPath "hp-hpia-$LatestVersion.exe"
-
-        if (Test-Path -LiteralPath $ExpectedSoftpaq -PathType Leaf)
-        {
-            $DownloadedSoftpaq =
-                Get-Item -LiteralPath $ExpectedSoftpaq -ErrorAction Stop
-        }
-        else
-        {
-            $DownloadedSoftpaq =
-                Get-ChildItem -LiteralPath $DownloadPath -Filter 'hp-hpia-*.exe' -File -ErrorAction SilentlyContinue |
-                Sort-Object -Property LastWriteTime -Descending |
-                Select-Object -First 1
-        }
-
-        if ($null -eq $DownloadedSoftpaq)
-        {
-            throw "Downloaded HP Image Assistant SoftPaq was not found in: $DownloadPath"
-        }
-
-        Write-Log -Message "Downloaded HP Image Assistant SoftPaq: [$($DownloadedSoftpaq.FullName)]"
-
-        New-Item -Path $StagingPath -ItemType Directory -Force -ErrorAction Stop | Out-Null
-        Write-Log -Message "Created HP Image Assistant staging folder: [$StagingPath]"
-
-        $ExtractArgumentString = '/s /e /f "{0}"' -f $StagingPath
-
-        Write-Log -Message "Extracting HP Image Assistant to staging path: [$StagingPath]"
-
-        $ExtractProcess =
-            Start-Process `
-                -FilePath $DownloadedSoftpaq.FullName `
-                -ArgumentList $ExtractArgumentString `
-                -Wait `
-                -PassThru `
-                -WindowStyle Hidden `
-                -ErrorAction Stop
-
-        Write-Log -Message "HP Image Assistant extractor exit code: [$($ExtractProcess.ExitCode)]"
-
-        # The HPIA SoftPaq self-extracting wrapper may return a non-zero exit code
-        # even when the requested payload was extracted successfully. Do not use the
-        # wrapper exit code as the extraction success criterion. Validate the staged
-        # HPImageAssistant.exe and its release version instead.
-
-        if (-not (Test-Path -LiteralPath $StagingHPIAExe -PathType Leaf))
-        {
-            throw "HPImageAssistant.exe was not found after staging extraction: $StagingHPIAExe"
-        }
-
-        $StagingHPIAFile =
-            Get-Item -LiteralPath $StagingHPIAExe -ErrorAction Stop
-
-        $StagingVersion = $StagingHPIAFile.VersionInfo.FileVersion
-
-        if ([string]::IsNullOrWhiteSpace($StagingVersion))
-        {
-            throw 'Unable to read staged HP Image Assistant version.'
-        }
-
-        $StagingBaseVersion =
-            Get-HPIABaseVersion -VersionString $StagingVersion
-
-        Write-Log -Message "Staged HP Image Assistant version: [$StagingVersion]"
-
-        if ($StagingBaseVersion -ne $LatestBaseVersion)
-        {
-            throw "Staged version [$StagingVersion] does not match expected release [$LatestVersion]."
-        }
-
-        Write-Log -Message 'Staged HP Image Assistant validation succeeded.'
-
-        if (Test-Path -LiteralPath $InstallPath -PathType Container)
-        {
-            Write-Log -Message "Moving current HP Image Assistant installation to backup path: [$BackupPath]"
-            Move-Item -LiteralPath $InstallPath -Destination $BackupPath -ErrorAction Stop
-            $PreviousInstallationBackedUp = $true
-        }
-
-        Write-Log -Message "Promoting staged HP Image Assistant installation to active path: [$InstallPath]"
-        Move-Item -LiteralPath $StagingPath -Destination $InstallPath -ErrorAction Stop
-
-        if (-not (Test-Path -LiteralPath $HPIAExe -PathType Leaf))
-        {
-            throw "HPImageAssistant.exe was not found after promotion: $HPIAExe"
-        }
-
-        $HPIAFile =
-            Get-Item -LiteralPath $HPIAExe -ErrorAction Stop
-
-        $InstalledVersion = $HPIAFile.VersionInfo.FileVersion
-
-        if ([string]::IsNullOrWhiteSpace($InstalledVersion))
-        {
-            throw 'Unable to read installed HP Image Assistant version after promotion.'
-        }
-
-        $InstalledBaseVersion =
-            Get-HPIABaseVersion -VersionString $InstalledVersion
-
-        Write-Log -Message "Installed HP Image Assistant version after promotion: [$InstalledVersion]"
-
-        if ($InstalledBaseVersion -ne $LatestBaseVersion)
-        {
-            throw "Installed version [$InstalledVersion] does not match expected release [$LatestVersion] after promotion."
-        }
-
-        Write-Log -Message 'Promoted HP Image Assistant validation succeeded.'
-
-        if (Test-Path -LiteralPath $BackupPath)
-        {
-            Write-Log -Message "Removing HP Image Assistant backup after successful promotion: [$BackupPath]"
-            Remove-Item -LiteralPath $BackupPath -Recurse -Force -ErrorAction Stop
-            $PreviousInstallationBackedUp = $false
-        }
-
-        if (Test-Path -LiteralPath $DownloadedSoftpaq.FullName -PathType Leaf)
-        {
-            Write-Log -Message "Removing downloaded HP Image Assistant SoftPaq: [$($DownloadedSoftpaq.FullName)]"
-            Remove-Item -LiteralPath $DownloadedSoftpaq.FullName -Force -ErrorAction Stop
-        }
-
-        Write-Log -Message 'HP Image Assistant successfully installed/updated transactionally.'
-    }
-    catch
-    {
-        $OriginalError = $_
-
-        Write-Log `
-            -Message "HP Image Assistant installation/update failed: $($OriginalError.Exception.Message)" `
-            -Level 'ERROR'
-
-        if ($PreviousInstallationBackedUp -and (Test-Path -LiteralPath $BackupPath -PathType Container))
-        {
-            try
-            {
-                Write-Log -Message 'Attempting HP Image Assistant rollback.'
-
-                if (Test-Path -LiteralPath $InstallPath)
-                {
-                    Write-Log -Message "Removing failed promoted HP Image Assistant installation: [$InstallPath]"
-                    Remove-Item -LiteralPath $InstallPath -Recurse -Force -ErrorAction Stop
-                }
-
-                Move-Item -LiteralPath $BackupPath -Destination $InstallPath -ErrorAction Stop
-
-                if (-not (Test-Path -LiteralPath $HPIAExe -PathType Leaf))
-                {
-                    throw "Rollback completed, but HPImageAssistant.exe was not found: $HPIAExe"
-                }
-
-                $RollbackVersion =
-                    (Get-Item -LiteralPath $HPIAExe -ErrorAction Stop).VersionInfo.FileVersion
-
-                Write-Log -Message "HP Image Assistant rollback succeeded. Restored version: [$RollbackVersion]"
-            }
-            catch
-            {
-                Write-Log `
-                    -Message "HP Image Assistant rollback failed: $($_.Exception.Message)" `
-                    -Level 'ERROR'
-            }
-        }
-
-        if (Test-Path -LiteralPath $StagingPath)
-        {
-            try
-            {
-                Remove-Item -LiteralPath $StagingPath -Recurse -Force -ErrorAction Stop
-                Write-Log -Message "Removed HP Image Assistant staging path after failure: [$StagingPath]"
-            }
-            catch
-            {
-                Write-Log `
-                    -Message "Unable to remove HP Image Assistant staging path after failure: $($_.Exception.Message)" `
-                    -Level 'WARNING'
-            }
-        }
-
-        throw $OriginalError
-    }
-
-    Write-Log -Message "HP Image Assistant executable path: [$HPIAExe]"
-}
+Initialize-HPDCFLog -Path $LogFile
 
 function Get-RegObject([string]$Path) {
     if (Test-Path -LiteralPath $Path) {
@@ -573,31 +250,97 @@ function Get-OptionalRegistryValue {
     return $Property.Value
 }
 
-function Get-Exclusions($FrameworkRegistry) {
-    if ($null -eq $FrameworkRegistry) {
-        return @($DefaultExcludeSoftPaqs)
+function Get-DeploymentRetryState {
+    if (-not (Test-Path -LiteralPath $DeploymentRetryStateFile -PathType Leaf)) {
+        return [pscustomobject]@{
+            Valid = $true
+            SnapshotExecutionId = ""
+            AttemptCount = 0
+        }
     }
 
-    $RawExclusions = Get-OptionalRegistryValue -Object $FrameworkRegistry -Name "ExcludeSoftPaqs"
+    try {
+        $state = Get-Content -LiteralPath $DeploymentRetryStateFile -Raw -ErrorAction Stop |
+            ConvertFrom-Json -ErrorAction Stop
 
-    if ($null -eq $RawExclusions -or
-        [string]::IsNullOrWhiteSpace([string]$RawExclusions)) {
-        return @($DefaultExcludeSoftPaqs)
+        if (
+            $null -eq $state -or
+            $null -eq $state.PSObject.Properties['SnapshotExecutionId'] -or
+            $null -eq $state.PSObject.Properties['AttemptCount']
+        ) {
+            throw "Retry state is missing required fields."
+        }
+
+        $stateSnapshotExecutionId = [string]$state.SnapshotExecutionId
+        $stateAttemptCount = 0
+        $attemptCountIsValid = [int]::TryParse([string]$state.AttemptCount, [ref]$stateAttemptCount)
+        $stateStatus = [string]$state.Status
+
+        if (
+            [string]::IsNullOrWhiteSpace($stateSnapshotExecutionId) -or
+            -not $attemptCountIsValid -or
+            $stateAttemptCount -lt 1 -or
+            $stateAttemptCount -gt 1000 -or
+            $stateStatus -notin @('InProgress', 'Completed', 'TimedOut')
+        ) {
+            throw "Retry state does not contain a valid snapshot execution ID, attempt count, or status."
+        }
+
+        return [pscustomobject]@{
+            Valid = $true
+            SnapshotExecutionId = $stateSnapshotExecutionId
+            AttemptCount = $stateAttemptCount
+            Status = $stateStatus
+        }
     }
+    catch {
+        Write-Log "Unable to read valid deployment retry state from [$DeploymentRetryStateFile]: $($_.Exception.Message)" "ERROR"
+        return [pscustomobject]@{
+            Valid = $false
+            SnapshotExecutionId = ""
+            AttemptCount = 0
+        }
+    }
+}
 
-    return @(
-        ([string]$RawExclusions) -split ',' |
-        ForEach-Object { $_.Trim() } |
-        Where-Object { $_ } |
-        ForEach-Object {
-            $sp = $_ -replace '^(?i)sp',''
-            if ($sp -notmatch '^\d+$') { throw "Invalid ExcludeSoftPaqs entry [$_]." }
-            $sp
-        } | Select-Object -Unique
+function Test-DeploymentRetryAllowed {
+    param(
+        [Parameter(Mandatory)][string]$TargetSnapshotExecutionId,
+        [bool]$ForceRunOverride = $false
     )
+
+    $retryState = Get-DeploymentRetryState
+    $decision = Get-HPDCFDeploymentRetryDecision `
+        -SnapshotExecutionId $TargetSnapshotExecutionId `
+        -RetrySnapshotExecutionId $retryState.SnapshotExecutionId `
+        -AttemptCount $retryState.AttemptCount `
+        -RetryStateValid $retryState.Valid `
+        -ForceRun $ForceRunOverride `
+        -MaximumAttempts $MaximumDeploymentAttempts
+
+    if (-not $decision.Allowed) {
+        if ($decision.Reason -eq 'RetryLimitReached') {
+            Write-Log "Snapshot [$TargetSnapshotExecutionId] has used all [$MaximumDeploymentAttempts] permitted DriverDeployment attempts. Automatic retry is blocked; use an explicit ForceRun or evaluate a new snapshot." "ERROR"
+        }
+        else {
+            Write-Log "Deployment retry state is invalid. Automatic deployment is blocked until an administrator repairs the state or uses ForceRun." "ERROR"
+        }
+
+        return $decision
+    }
+
+    if ($ForceRunOverride) {
+        Write-Log "ForceRun override is enabled for snapshot [$TargetSnapshotExecutionId]; the automatic retry cap will not block this administrative run." "WARNING"
+    }
+
+    return $decision
 }
 
 function Get-LatestSnapshot {
+    param(
+        [string]$SnapshotExecutionId
+    )
+
     $markers = @(
         Get-ChildItem -LiteralPath $SnapshotFolder -Filter "Evaluation-*.success" `
             -File -ErrorAction SilentlyContinue | Sort-Object LastWriteTime -Descending
@@ -612,6 +355,10 @@ function Get-LatestSnapshot {
         try {
             $manifest = Get-Content $manifestPath -Raw | ConvertFrom-Json
             if ([string]::IsNullOrWhiteSpace([string]$manifest.ExecutionId)) { continue }
+            if (
+                -not [string]::IsNullOrWhiteSpace($SnapshotExecutionId) -and
+                [string]$manifest.ExecutionId -ne $SnapshotExecutionId
+            ) { continue }
 
             $markerMap = @{}
             foreach ($line in Get-Content $marker.FullName) {
@@ -630,18 +377,40 @@ function Get-LatestSnapshot {
                 SPListPath=$spListPath
                 SoftPaqs=$spList
             }
-        } catch { continue }
+        } catch {
+            Write-Log "Skipping unreadable or corrupted snapshot candidate [$($marker.Name)]: $($_.Exception.Message)" "WARNING"
+            continue
+        }
     }
     return $null
 }
 
-function Write-Request([string]$Mode,[string]$SnapshotId,[string]$SPListPath) {
+
+function Get-DeploymentActiveCreatedAt {
+    if (-not (Test-Path -LiteralPath $ActiveFlagFile -PathType Leaf)) {
+        return ''
+    }
+
+    foreach ($line in Get-Content -LiteralPath $ActiveFlagFile -ErrorAction Stop) {
+        if ($line -match '^CreatedAt=(?<Value>.*)$') {
+            return [string]$Matches.Value
+        }
+    }
+
+    return ''
+}
+
+function Write-Request([string]$Mode,[string]$SnapshotId,[string]$SPListPath,[string]$CreatedAt = "") {
     if (-not (Test-Path -LiteralPath $DeploymentFolder -PathType Container)) {
         New-Item -Path $DeploymentFolder -ItemType Directory -Force -ErrorAction Stop | Out-Null
     }
 
+    if ([string]::IsNullOrWhiteSpace($CreatedAt)) {
+        $CreatedAt = (Get-Date).ToString("o")
+    }
+
     $request = [ordered]@{
-        CreatedAt=(Get-Date).ToString("o")
+        CreatedAt=$CreatedAt
         ExecutionId=$ExecutionId
         ComponentVersion=$ComponentVersion
         Mode=$Mode
@@ -856,7 +625,10 @@ function Test-HPConnectivity {
 function Test-PSADTBusy {
     try {
         $processes = @(
-            Get-CimInstance -ClassName Win32_Process -ErrorAction Stop |
+            Get-CimInstance `
+                -ClassName Win32_Process `
+                -Filter "Name = 'Invoke-AppDeployToolkit.exe' OR Name = 'powershell.exe' OR Name = 'pwsh.exe'" `
+                -ErrorAction Stop |
                 Where-Object {
                     $_.Name -ieq "Invoke-AppDeployToolkit.exe" -or
                     (
@@ -913,9 +685,9 @@ function Clear-ForceAllPendingState {
         }
     }
 
-    foreach ($file in @($RequestFile,$DeploymentSPListFile,$ActiveFlagFile)) {
+    foreach ($file in @($RequestFile,$DeploymentSPListFile,$ActiveFlagFile,$ForceAllSPListFile)) {
         if (Test-Path -LiteralPath $file -PathType Leaf) {
-            Write-Log "Removing obsolete deployment state: [$file]"
+            Write-Log "Removing obsolete transient state: [$file]"
             Remove-Item -LiteralPath $file -Force -ErrorAction Stop
         }
     }
@@ -936,22 +708,100 @@ function Clear-ForceAllPendingState {
 }
 
 
-function Get-HPIAJsonReportState {
-    $state = @{}
+function Get-DeferredRequestCreatedAt {
+    param([object]$Request)
 
-    Get-ChildItem `
-        -Path $IAReportFolder `
-        -Filter "*.json" `
-        -File `
-        -ErrorAction SilentlyContinue |
-        ForEach-Object {
-            $state[$_.FullName] = @{
-                LastWriteTimeUtc = $_.LastWriteTimeUtc
-                Length           = $_.Length
+    if ($null -ne $Request) {
+        $createdAtProperty = $Request.PSObject.Properties["CreatedAt"]
+        if ($null -ne $createdAtProperty) {
+            $createdAt = [string]$createdAtProperty.Value
+            $parsedCreatedAt = [datetimeoffset]::MinValue
+            if ([datetimeoffset]::TryParse(
+                $createdAt,
+                [Globalization.CultureInfo]::InvariantCulture,
+                [Globalization.DateTimeStyles]::None,
+                [ref]$parsedCreatedAt
+            )) {
+                return $createdAt
             }
         }
+    }
 
-    return $state
+    $activeFlagCreatedAt = Get-DeploymentActiveCreatedAt
+    $parsedActiveFlagCreatedAt = [datetimeoffset]::MinValue
+    if ([datetimeoffset]::TryParse(
+        $activeFlagCreatedAt,
+        [Globalization.CultureInfo]::InvariantCulture,
+        [Globalization.DateTimeStyles]::None,
+        [ref]$parsedActiveFlagCreatedAt
+    )) {
+        return $activeFlagCreatedAt
+    }
+
+    if (Test-Path -LiteralPath $RequestFile -PathType Leaf) {
+        return (Get-Item -LiteralPath $RequestFile -ErrorAction Stop).LastWriteTimeUtc.ToString("o")
+    }
+
+    return ""
+}
+
+
+function Get-DeferredSnapshotRecoveryDecision {
+    param(
+        [Parameter(Mandatory)]
+        [object]$DeferState,
+
+        [object]$Request,
+
+        [Parameter(Mandatory)]
+        [bool]$PSADTBusy,
+
+        [Parameter(Mandatory)]
+        [bool]$SnapshotAvailable
+    )
+
+    $createdAt = Get-DeferredRequestCreatedAt -Request $Request
+    $decisionParameters = @{
+        CreatedAt = $createdAt
+        DeferStatePresent = [bool]$DeferState.Present
+        PSADTBusy = $PSADTBusy
+        SnapshotAvailable = $SnapshotAvailable
+        StaleAfterHours = $DeferredSnapshotRecoveryAfterHours
+    }
+
+    return Get-HPDCFDeferredSnapshotRecoveryDecision @decisionParameters
+}
+
+
+function Clear-DriverDeploymentDeferredState {
+    param(
+        [Parameter(Mandatory)]
+        [object]$DeferState,
+
+        [Parameter(Mandatory)]
+        [string]$Reason
+    )
+
+    Write-Log "Clearing deferred DriverDeployment state. Reason: [$Reason]." "WARNING"
+
+    if (Test-Path -LiteralPath $DeferState.RegistryPath -PathType Container) {
+        Write-Log "Removing stale DriverDeployment PSADT defer state: [$($DeferState.RegistryPath)]" "WARNING"
+        Remove-Item -LiteralPath $DeferState.RegistryPath -Recurse -Force -ErrorAction Stop
+    }
+
+    foreach ($file in @(
+        $RequestFile,
+        $DeploymentSPListFile,
+        $ActiveFlagFile,
+        "$RequestFile.tmp",
+        "$DeploymentSPListFile.tmp",
+        "$ActiveFlagFile.tmp"
+    )) {
+        if (Test-Path -LiteralPath $file -PathType Leaf) {
+            Write-Log "Removing stale deferred deployment handoff state: [$file]" "WARNING"
+            Remove-Item -LiteralPath $file -Force -ErrorAction Stop
+        }
+    }
 }
 
 function Get-ForceAllHPIAPreflight {
@@ -959,96 +809,35 @@ function Get-ForceAllHPIAPreflight {
     Write-Log "HPIA executable: [$HPIACommand]"
     Write-Log "HPIA preflight arguments: [$HPIAForceAllPreflightArguments]"
 
-    $reportsBefore = Get-HPIAJsonReportState
+    $reportsBefore = Get-HPDCFHPIAJsonReportState -ReportFolder $IAReportFolder
 
-    $process = Start-Process `
+    $processExitCode = Invoke-HPDCFProcessWithTimeout `
         -FilePath $HPIACommand `
         -ArgumentList $HPIAForceAllPreflightArguments `
-        -Wait `
-        -PassThru `
+        -TimeoutSeconds ($HPIATimeoutMinutes * 60) `
         -WindowStyle Hidden `
-        -ErrorAction Stop
-
-    $processExitCode = [int]$process.ExitCode
+        -LogAction {
+            param($Message, $Level)
+            $LogParameters = @{ Message = $Message }
+            if ($null -ne $Level) { $LogParameters.Level = $Level }
+            Write-Log @LogParameters
+        }
 
     Write-Log "ForceAll HPIA preflight process finished with exit code [$processExitCode]."
 
-    $changedReports = @()
-
-    foreach ($report in @(
-        Get-ChildItem `
-            -Path $IAReportFolder `
-            -Filter "*.json" `
-            -File `
-            -ErrorAction SilentlyContinue
-    )) {
-        $isChanged = $false
-
-        if (-not $reportsBefore.ContainsKey($report.FullName)) {
-            $isChanged = $true
-        }
-        else {
-            $previous = $reportsBefore[$report.FullName]
-
-            if (
-                $report.LastWriteTimeUtc -ne $previous.LastWriteTimeUtc -or
-                $report.Length -ne $previous.Length
-            ) {
-                $isChanged = $true
-            }
+    $selectedReport = Find-HPDCFLatestHPIAReport `
+        -ReportFolder $IAReportFolder `
+        -ReportsBefore $reportsBefore `
+        -LogAction {
+            param($Message, $Level)
+            $LogParameters = @{ Message = $Message }
+            if ($null -ne $Level) { $LogParameters.Level = $Level }
+            Write-Log @LogParameters
         }
 
-        if (-not $isChanged) {
-            continue
-        }
-
-        try {
-            $content =
-                Get-Content `
-                    -LiteralPath $report.FullName `
-                    -Raw `
-                    -ErrorAction Stop |
-                ConvertFrom-Json -ErrorAction Stop
-
-            if ($null -eq $content.HPIA) {
-                continue
-            }
-
-            $lastAnalyzedDateString =
-                [string]$content.HPIA.LastAnalyzedDate
-
-            if ([string]::IsNullOrWhiteSpace($lastAnalyzedDateString)) {
-                continue
-            }
-
-            $lastAnalyzedDate =
-                [DateTimeOffset]::Parse(
-                    $lastAnalyzedDateString,
-                    [System.Globalization.CultureInfo]::InvariantCulture,
-                    [System.Globalization.DateTimeStyles]::RoundtripKind
-                )
-
-            $changedReports += [PSCustomObject]@{
-                File       = $report
-                Content    = $content
-                AnalyzedAt = $lastAnalyzedDate
-            }
-        }
-        catch {
-            Write-Log `
-                "Unable to parse changed ForceAll HPIA JSON report [$($report.FullName)]: $($_.Exception.Message)" `
-                "WARNING"
-        }
-    }
-
-    if ($changedReports.Count -eq 0) {
+    if ($null -eq $selectedReport) {
         throw "ForceAll preflight failed: no new or modified HPIA JSON report could be validated."
     }
-
-    $selectedReport =
-        $changedReports |
-        Sort-Object AnalyzedAt -Descending |
-        Select-Object -First 1
 
     $reportPath = $selectedReport.File.FullName
     $reportJson = $selectedReport.Content
@@ -1215,7 +1004,12 @@ function Set-ForceAllSPList {
 }
 
 function Start-ForceAllHPIARemediation {
-    Invoke-HPIAInstallOrUpdate
+    Invoke-HPDCFHPIAInstallOrUpdate -LogAction {
+        param($Message, $Level)
+        $LogParameters = @{ Message = $Message }
+        if ($null -ne $Level) { $LogParameters.Level = $Level }
+        Write-Log @LogParameters
+    }
 
     if (-not (Test-Path -LiteralPath $HPIACommand -PathType Leaf)) {
         throw "HP Image Assistant was not found: $HPIACommand"
@@ -1250,14 +1044,17 @@ function Start-ForceAllHPIARemediation {
     Write-Log "HPIA executable: [$HPIACommand]"
     Write-Log "HPIA install arguments: [$HPIAForceAllInstallArguments]"
 
-    $process = Start-Process `
+    $exitCode = Invoke-HPDCFProcessWithTimeout `
         -FilePath $HPIACommand `
         -ArgumentList $HPIAForceAllInstallArguments `
-        -Wait `
-        -PassThru `
-        -ErrorAction Stop
-
-    $exitCode = [int]$process.ExitCode
+        -TimeoutSeconds ($HPIATimeoutMinutes * 60) `
+        -WindowStyle Hidden `
+        -LogAction {
+            param($Message, $Level)
+            $LogParameters = @{ Message = $Message }
+            if ($null -ne $Level) { $LogParameters.Level = $Level }
+            Write-Log @LogParameters
+        }
 
     Write-Log "ForceAll HPIA remediation process finished with exit code [$exitCode]."
 
@@ -1306,6 +1103,25 @@ function Start-ForceAllHPIARemediation {
 try {
     if ($ForceRun -and $ForceAll) { throw "-ForceRun and -ForceAll cannot be combined." }
 
+    $Mutex = New-Object System.Threading.Mutex(
+        $false,
+        $HPIAExecutionMutexName
+    )
+
+    try {
+        $MutexAcquired = $Mutex.WaitOne(0)
+    }
+    catch [System.Threading.AbandonedMutexException] {
+        $MutexAcquired = $true
+        Write-Log "The shared HPIA execution mutex was abandoned by a previous process; continuing with recovery ownership." "WARNING"
+    }
+
+    if (-not $MutexAcquired) {
+        $Reason = "HPIAExecutionBusy"
+        Write-Log "Another HP-DCF component is using HPIA. DriverDeployer will retry on a later execution." "WARNING"
+        return
+    }
+
     $fw = Get-RegObject $FrameworkRegistryPath
     $cfg = Get-RegObject $ComponentRegistryPath
     $fwEnabled = Get-Enabled $fw "Framework" $DefaultFrameworkEnabled
@@ -1345,15 +1161,12 @@ try {
         Write-Log "Broad deployment delay: [$broadDelay] day(s)."
     }
 
-    $deferState = $null
-    if (-not $ForceAll) {
-        $deferState = Get-DriverDeploymentDeferState
-        Write-Log "DriverDeployment InstallName: [$($deferState.InstallName)]"
-        Write-Log "DriverDeployment defer state: [$($deferState.Present)]"
+    $deferState = Get-DriverDeploymentDeferState
+    Write-Log "DriverDeployment InstallName: [$($deferState.InstallName)]"
+    Write-Log "DriverDeployment defer state: [$($deferState.Present)]"
 
-        if ($deferState.Present) {
-            Write-Log "DriverDeployment DeferTimesRemaining: [$($deferState.DeferTimesRemaining)]"
-        }
+    if ($deferState.Present) {
+        Write-Log "DriverDeployment DeferTimesRemaining: [$($deferState.DeferTimesRemaining)]"
     }
 
     if (-not $ForceRun -and -not $ForceAll) {
@@ -1361,10 +1174,17 @@ try {
         if (-not $deployerEnabled) { $Reason="DriverDeployerDisabled"; Write-Log "DriverDeployer disabled. No action."; return }
     }
 
-    if ((-not $ForceAll) -and $null -ne $deferState -and $deferState.Present) {
+    if ($ForceAll -and $deferState.Present) {
+        $Reason = "DeferredDeploymentActive"
+        Write-Log "A deferred DriverDeployment is active. ForceAll will not run concurrently with that deployment." "WARNING"
+        return
+    }
+
+    if ((-not $ForceAll) -and $deferState.Present) {
         Write-Log "Deferred DriverDeployment detected."
 
         $deferredSnapshotExecutionId = ""
+        $deferredRequest = $null
 
         if (Test-Path -LiteralPath $RequestFile -PathType Leaf) {
             try {
@@ -1380,8 +1200,26 @@ try {
             }
         }
 
+        if (Test-PSADTBusy) {
+            $Reason = "PSADTBusy"
+            Write-Log "Another PSADT deployment is active. Deferred DriverDeployment recovery will wait for a later execution." "WARNING"
+            return
+        }
+        if ([string]::IsNullOrWhiteSpace($deferredSnapshotExecutionId)) {
+            $recoveryDecision = Get-DeferredSnapshotRecoveryDecision -DeferState $deferState -Request $deferredRequest -PSADTBusy $false -SnapshotAvailable $false
+
+            if ($recoveryDecision.Recover) {
+                Clear-DriverDeploymentDeferredState -DeferState $deferState -Reason $recoveryDecision.Reason
+                $Reason = "DeferredSnapshotExpired"
+                return
+            }
+
+            $Reason = "DeferredSnapshotUnavailable"
+            Write-Log "Deferred deployment request does not identify a source snapshot. Recovery decision: [$($recoveryDecision.Reason)]. Leaving the defer state in place." "ERROR"
+            return
+        }
+
         if (
-            -not [string]::IsNullOrWhiteSpace($deferredSnapshotExecutionId) -and
             (Test-SnapshotDeployed -SnapshotExecutionId $deferredSnapshotExecutionId)
         ) {
             $SnapshotExecutionId = $deferredSnapshotExecutionId
@@ -1397,7 +1235,14 @@ try {
                     -ErrorAction Stop
             }
 
-            foreach ($file in @($RequestFile,$DeploymentSPListFile,$ActiveFlagFile)) {
+            foreach ($file in @(
+                $RequestFile,
+                $DeploymentSPListFile,
+                $ActiveFlagFile,
+                "$RequestFile.tmp",
+                "$DeploymentSPListFile.tmp",
+                "$ActiveFlagFile.tmp"
+            )) {
                 if (Test-Path -LiteralPath $file -PathType Leaf) {
                     Write-Log "Removing stale deployment handoff state: [$file]"
                     Remove-Item `
@@ -1414,26 +1259,152 @@ try {
 
         Write-Log "Deferred deployment resume takes precedence over snapshot selection."
 
-        if (Test-PSADTBusy) {
-            $Reason = "PSADTBusy"
-            Write-Log "Another PSADT deployment is active. Deferred DriverDeployment will be retried on a later execution. No action."
+
+        $deferredSnapshot = Get-LatestSnapshot -SnapshotExecutionId $deferredSnapshotExecutionId
+        if ($null -eq $deferredSnapshot) {
+            $recoveryDecision = Get-DeferredSnapshotRecoveryDecision -DeferState $deferState -Request $deferredRequest -PSADTBusy $false -SnapshotAvailable $false
+
+            if ($recoveryDecision.Recover) {
+                Write-Log "Frozen source snapshot [$deferredSnapshotExecutionId] is unavailable after [$([math]::Round($recoveryDecision.Age.TotalHours,2))] hour(s) without a running PSADT process."
+                Clear-DriverDeploymentDeferredState -DeferState $deferState -Reason $recoveryDecision.Reason
+                $Reason = "DeferredSnapshotExpired"
+                return
+            }
+
+            $Reason = "DeferredSnapshotUnavailable"
+            Write-Log "The frozen source snapshot for deferred execution [$deferredSnapshotExecutionId] is missing or invalid. Recovery decision: [$($recoveryDecision.Reason)]. Leaving the defer state in place." "ERROR"
             return
         }
 
-        Write-Log "No active PSADT deployment detected. Resuming deferred DriverDeployment."
+        $rawExclusions = Get-OptionalRegistryValue -Object $fw -Name "ExcludeSoftPaqs"
+        $exclusions = @(
+            ConvertTo-HPDCFExcludedSoftPaqs `
+                -Value $rawExclusions `
+                -DefaultValue $DefaultExcludeSoftPaqs
+        )
+
+        $effective = @(
+            Get-HPDCFDeployableSoftPaqs `
+                -SoftPaqs $deferredSnapshot.SoftPaqs `
+                -ExcludedSoftPaqs $exclusions
+        )
+
+        $SnapshotExecutionId = $deferredSnapshotExecutionId
+        $deferredForceRunOverride = (
+            $ForceRun -or
+            [string]$deferredRequest.Mode -eq 'ForceRun'
+        )
+        $deferredRetryDecision = Test-DeploymentRetryAllowed `
+            -TargetSnapshotExecutionId $SnapshotExecutionId `
+            -ForceRunOverride $deferredForceRunOverride
+        if (-not $deferredRetryDecision.Allowed) {
+            $Reason = $deferredRetryDecision.Reason
+            if ($Reason -eq 'RetryLimitReached') {
+                Clear-DriverDeploymentDeferredState `
+                    -DeferState $deferState `
+                    -Reason 'DeploymentRetryLimitReached'
+                $Reason = 'DeploymentRetryLimitReached'
+                Write-Log "Cleared stale deferred state after the automatic attempt limit was reached; a later snapshot may be considered." "WARNING"
+            }
+            return
+        }
+
+        $EffectiveSoftPaqCount = $effective.Count
+        Write-Log "Deferred source snapshot SoftPaq count: [$($deferredSnapshot.SoftPaqs.Count)]"
+        Write-Log "Current Framework ExcludeSoftPaqs: [$($exclusions -join ',')]"
+        Write-Log "Deferred resume SoftPaq count after exclusions: [$EffectiveSoftPaqCount]"
+
+        if ($EffectiveSoftPaqCount -eq 0) {
+            Write-Log "All SoftPaqs in the deferred snapshot are currently excluded. Clearing defer and handoff state without writing a deployed marker." "WARNING"
+
+            if (Test-Path -LiteralPath $deferState.RegistryPath -PathType Container) {
+                Remove-Item `
+                    -LiteralPath $deferState.RegistryPath `
+                    -Recurse `
+                    -Force `
+                    -ErrorAction Stop
+            }
+
+            foreach ($file in @(
+                $RequestFile,
+                $DeploymentSPListFile,
+                $ActiveFlagFile,
+                "$RequestFile.tmp",
+                "$DeploymentSPListFile.tmp",
+                "$ActiveFlagFile.tmp"
+            )) {
+                if (Test-Path -LiteralPath $file -PathType Leaf) {
+                    Remove-Item -LiteralPath $file -Force -ErrorAction Stop
+                }
+            }
+
+            $Reason = "NoApplicableSoftPaqs"
+            Write-Log "Deferred deployment state cleared because no applicable SoftPaqs remain."
+            return
+        }
+
+        $temporarySPListPath = "$DeploymentSPListFile.tmp"
+        $effective |
+            Set-Content -LiteralPath $temporarySPListPath -Encoding ASCII -ErrorAction Stop
+        Move-Item `
+            -LiteralPath $temporarySPListPath `
+            -Destination $DeploymentSPListFile `
+            -Force `
+            -ErrorAction Stop
+
+        $requestMode = [string]$deferredRequest.Mode
+        if ($requestMode -notin @("Snapshot", "ForceRun")) {
+            $requestMode = "Snapshot"
+        }
+        Write-Request $requestMode $deferredSnapshotExecutionId $DeploymentSPListFile (Get-DeferredRequestCreatedAt -Request $deferredRequest)
+
+        Write-Log "No active PSADT deployment detected. Resuming deferred DriverDeployment from the frozen source snapshot after applying current exclusions."
         Start-Deployment $command $arguments
         $Outcome = "Started"
         $Reason = "DeferredResume"
         return
     }
 
-    if ((-not $ForceAll) -and (Test-Path -LiteralPath $ActiveFlagFile -PathType Leaf)) {
-        $Reason="DeploymentActive"
-        Write-Log "Deployment ownership flag exists without current DriverDeployment defer state: [$ActiveFlagFile]. No action."
-        return
+    if (Test-Path -LiteralPath $ActiveFlagFile -PathType Leaf) {
+        $psadtBusy = Test-PSADTBusy
+        $activeFlagCreatedAt = Get-DeploymentActiveCreatedAt
+        $recoveryDecision = Get-HPDCFDeploymentActiveRecoveryDecision `
+            -CreatedAt $activeFlagCreatedAt `
+            -DeferStatePresent $deferState.Present `
+            -PSADTBusy $psadtBusy `
+            -StaleAfterHours $DeploymentActiveStaleAfterHours
+
+        if ($recoveryDecision.Recover) {
+            Write-Log "Recovering stale deployment ownership flag after [$([math]::Round($recoveryDecision.Age.TotalHours, 2))] hour(s); no defer state or PSADT process is active." "WARNING"
+
+            foreach ($file in @(
+                $RequestFile,
+                $DeploymentSPListFile,
+                $ActiveFlagFile,
+                "$RequestFile.tmp",
+                "$DeploymentSPListFile.tmp",
+                "$ActiveFlagFile.tmp"
+            )) {
+                if (Test-Path -LiteralPath $file -PathType Leaf) {
+                    Write-Log "Removing stale deployment handoff state: [$file]" "WARNING"
+                    Remove-Item -LiteralPath $file -Force -ErrorAction Stop
+                }
+            }
+        }
+        else {
+            $Reason = "DeploymentActive"
+            Write-Log "Deployment ownership flag remains in place. Recovery decision: [$($recoveryDecision.Reason)]. No action." "WARNING"
+            return
+        }
     }
 
     if ($ForceAll) {
+        if (Test-PSADTBusy) {
+            $Reason = "PSADTBusy"
+            Write-Log "An active PSADT deployment was detected. ForceAll will not run concurrently with that deployment." "WARNING"
+            return
+        }
+
         $forceAllExitCode = Start-ForceAllHPIARemediation
         $Outcome = "Success"
         $Reason = if ($forceAllExitCode -in @(1641,3010)) {"ForceAllRestartRequired"} elseif ($forceAllExitCode -eq 256) {"ForceAllNoRecommendations"} else {"ForceAll"}
@@ -1455,6 +1426,19 @@ try {
         return
     }
 
+    $retryDecision = Test-DeploymentRetryAllowed `
+        -TargetSnapshotExecutionId $SnapshotExecutionId `
+        -ForceRunOverride $ForceRun
+    if (-not $retryDecision.Allowed) {
+        $Reason = if ($retryDecision.Reason -eq 'RetryLimitReached') {
+            'DeploymentRetryLimitReached'
+        }
+        else {
+            $retryDecision.Reason
+        }
+        return
+    }
+
     if ([int]$snapshot.Manifest.RecommendationCount -eq 0) {
         $Reason="NoRecommendations"
         Write-Log "Selected snapshot contains no recommendations. No action."
@@ -1471,9 +1455,14 @@ try {
     }
 
 
-    $exclusions=Get-Exclusions $fw
+    $rawExclusions = Get-OptionalRegistryValue -Object $fw -Name "ExcludeSoftPaqs"
+    $exclusions = @(ConvertTo-HPDCFExcludedSoftPaqs -Value $rawExclusions -DefaultValue $DefaultExcludeSoftPaqs)
     Write-Log "Framework ExcludeSoftPaqs: [$($exclusions -join ',')]"
-    $effective=@($snapshot.SoftPaqs | Where-Object {$_ -notin $exclusions})
+    $effective = @(
+        Get-HPDCFDeployableSoftPaqs `
+            -SoftPaqs $snapshot.SoftPaqs `
+            -ExcludedSoftPaqs $exclusions
+    )
     $EffectiveSoftPaqCount=$effective.Count
     Write-Log "Snapshot SoftPaq count: [$($snapshot.SoftPaqs.Count)]"
     Write-Log "Effective deployment SoftPaq count: [$EffectiveSoftPaqCount]"
@@ -1499,7 +1488,27 @@ try {
         Write-Log "Created deployment handoff folder: [$DeploymentFolder]"
     }
 
-    $effective | Set-Content -LiteralPath $DeploymentSPListFile -Encoding ASCII
+    $temporarySPListPath = "$DeploymentSPListFile.tmp"
+    try {
+        $effective |
+            Set-Content `
+                -LiteralPath $temporarySPListPath `
+                -Encoding ASCII `
+                -ErrorAction Stop
+
+        Move-Item `
+            -LiteralPath $temporarySPListPath `
+            -Destination $DeploymentSPListFile `
+            -Force `
+            -ErrorAction Stop
+    }
+    catch {
+        if (Test-Path -LiteralPath $temporarySPListPath -PathType Leaf) {
+            Remove-Item -LiteralPath $temporarySPListPath -Force -ErrorAction SilentlyContinue
+        }
+
+        throw
+    }
     $requestMode=if ($ForceRun) {"ForceRun"} else {"Snapshot"}
     Write-Request $requestMode $SnapshotExecutionId $DeploymentSPListFile
 
@@ -1527,7 +1536,18 @@ finally {
     if ($Timer.IsRunning) {$Timer.Stop()}
     $duration=[math]::Round($Timer.Elapsed.TotalSeconds,2)
     $mode=if ($ForceAll) {"ForceAll"} elseif ($ForceRun) {"ForceRun"} else {"Normal"}
-    Write-Log "SUMMARY|ExecutionId=$ExecutionId|ComponentVersion=$ComponentVersion|Mode=$mode|Outcome=$Outcome|Reason=$Reason|SnapshotExecutionId=$SnapshotExecutionId|SoftPaqs=$EffectiveSoftPaqCount|DurationSeconds=$duration"
+    try {
+        Write-Log "SUMMARY|ExecutionId=$ExecutionId|ComponentVersion=$ComponentVersion|Mode=$mode|Outcome=$Outcome|Reason=$Reason|SnapshotExecutionId=$SnapshotExecutionId|SoftPaqs=$EffectiveSoftPaqCount|DurationSeconds=$duration"
+    }
+    finally {
+        if ($MutexAcquired) {
+            try { $Mutex.ReleaseMutex() } catch { }
+        }
+        if ($null -ne $Mutex) {
+            $Mutex.Dispose()
+        }
+    }
+
     if ($Outcome -eq "Failed") {exit 1}
     exit 0
 }

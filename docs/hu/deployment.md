@@ -46,11 +46,13 @@ A Pilot-populáció javasolt kialakításához, a monitoring-követelményekhez 
 
 ## Interaktív drivertelepítés
 
-Normal/ForceRun esetén a DriverDeployer a dedikált DriverDeployment PSADT-t indítja. Ez kezeli a felhasználói párbeszédet, a telepítés elhalasztását és folytatását, valamint az SPList-alapú HPIA-telepítést. A jelenlegi csomag három elhalasztási lehetőséget biztosít.
+Normal/ForceRun esetén a DriverDeployer a dedikált DriverDeployment PSADT-t indítja. Ez kezeli a felhasználói párbeszédet, a telepítés elhalasztását és folytatását, valamint az SPList-alapú HPIA-telepítést. A jelenlegi csomag három elhalasztási lehetőséget biztosít. Közvetlenül a HPIA indítása előtt a DriverDeployment megvárja a közös globális HPIA-mutexet, legfeljebb 90 percig; így a telepítés nem fut egyidejűleg az Evaluator vagy a ForceAll HPIA-műveletével, de a mutexet nem tartja a felhasználói döntés ideje alatt. Ha a mutex megszerzése időtúllépés miatt sikertelen, a csomag törli a defer- és handoff-állapotot az újrapróbáláshoz. A folyamatkezelő megvárja a HPIA gyermekfolyamatait, és 90 perces korlátot alkalmaz a teljes HPIA-folyamatfára. Timeout esetén a HP-DCF leállítja és ellenőrzi a nyomon követett folyamatfát, mielőtt a PSADT törli a defer-előzményt és az átmeneti handoff állapotot, elengedi a mutexet, majd hibával kilép. A próbát a handoff törlése előtt tartósan rögzíti a `Deployment.retry.json` fájlban; így a snapshot a három HPIA-indítási korlát eléréséig próbálható újra. A számláló a PSADT defer-előzmény és az átadási fájlok törlése után is megmarad. Az új snapshot új próbakeretet kap, a kifejezett `ForceRun` pedig felülbírálhatja az automatikus korlátot.
 
-Meglévő PSADT elhalasztási állapot esetén egy későbbi DriverDeployer-futás először ezt folytatja, és csak utána foglalkozik új snapshottal.
+Meglévő PSADT elhalasztási állapot esetén egy későbbi DriverDeployer-futás először ezt folytatja, és csak utána foglalkozik új snapshottal. A HPIA indítása előtti felhasználói halasztás nem fogyaszt próbát. Három próbálkozás után a Deployer `DeploymentRetryLimitReached` indokkal tiltja a további automatikus indítást; ha PSADT már nem fut, a megmaradt defer- és handoff-állapotot is eltávolítja, hogy egy későbbi snapshot feldolgozható legyen. Hibás retry-állapot esetén `RetryStateInvalid` jelenik meg.
 
-Ha a HPIA befejezett hibás eredménnyel tér vissza, a DriverDeployment nem hozza létre a snapshot-specifikus `.deployed` markert. Törli az átmeneti `Deployment.active`, `Deployment.request.json` és `Deployment.splist.txt` handoff állapotot, és az eredeti HPIA hibakódot adja vissza. Az immutable forrás-snapshot így egy későbbi DriverDeployer-futás számára továbbra is újrapróbálható marad. Retry esetén az aktuális framework exclusionök ismét érvényesülnek, a HPIA pedig újraelemzi a rögzített SPListet, így az aktuális applicability dönti el, mi igényel még remediationt, nem a korábbi SoftPaq process exit kódok.
+Ha a HPIA befejezett hibás eredménnyel tér vissza, a DriverDeployment nem hozza létre a snapshot-specifikus `.deployed` markert. Törli az átmeneti `Deployment.active`, `Deployment.request.json` és `Deployment.splist.txt` handoff állapotot, és az eredeti HPIA hibakódot adja vissza. Az immutable forrás-snapshot csak a snapshothoz tartozó próbakeret kimerüléséig indítható újra. Retry esetén az aktuális framework exclusionök ismét érvényesülnek, a HPIA pedig újraelemzi a rögzített SPListet, így az aktuális applicability dönti el, mi igényel még remediationt, nem a korábbi SoftPaq process exit kódok.
+
+Időtúllépéskor a DriverDeployment naplózza a snapshot azonosítóját, a próbák számát, a rögzített SPListet és – ha elérhető – a friss HPIA debug napló utolsó sorait. A HPIA naplója nem feltétlenül nevezi meg pontosan a timeoutkor futó SoftPaqot. A Scheduled Task négyórás korlátja csak a saját műveleteire vonatkozik; a DriverDeployer külön folyamatként indítja a PSADT-t. Ha a folyamatfa leállása nem igazolható, a HP-DCF megtartja a HPIA-mutexet és ritkított ellenőrzéssel vár, hogy ne induljon párhuzamos HP-DCF HPIA-művelet. Ilyenkor kézi beavatkozásra vagy újraindításra lehet szükség.
 
 Az elhalasztott deployment, illetve a végleges HPIA process eredmény rendelkezésre állása előtt bekövetkező hiba megtartja a meglévő ownership állapotot, és nem minősül befejezett HPIA hibának.
 
@@ -83,11 +85,11 @@ Verzióalapú alkalmazásdetektálásnál a `FrameworkVersion` értéket a deplo
 
 ## Verziózás
 
-v1.0.11:
+v1.0.24:
 
 ```text
-Framework       1.0.11
-DriverEvaluator 1.0.5
-DriverDeployer  1.0.7
+Framework       1.0.24
+DriverEvaluator 1.0.14
+DriverDeployer  1.0.19
 Administrative Template  1.0.1
 ```

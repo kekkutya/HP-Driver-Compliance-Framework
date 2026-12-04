@@ -44,13 +44,23 @@ Normal execution performs inexpensive local eligibility checks first. When the f
 
 The HPIA release check runs only after DriverEvaluator reaches the actual evaluation path. If the required HP CMSL commands are unavailable, HP update information cannot be retrieved, or a required HPIA installation/update fails, evaluation fails and does not continue with a potentially outdated HPIA.
 
+HPIALifecycle captures the existing JSON report state before HPIA starts and selects the newest valid report created or changed by that run. DriverEvaluator remains responsible for validating the selected report's HPIA result and recommendation data. The shared report selection is covered by `tests/HPDCFHPIAReport.Tests.ps1`.
+
+Each HPIA process has a 90-minute limit. If evaluation times out, DriverEvaluator terminates the HPIA process tree and keeps the shared HPIA mutex until all tracked descendants have exited.
+
+The Pester suite includes a regression test that starts a parent PowerShell process with a sleeping child and verifies that a timeout terminates both processes.
+
 A successful evaluation with zero recommendations is still a valid snapshot.
 
 ## Scheduling
 
+The schedule calculation is provided by HPDCFScheduling.psm1. It accepts the resolved configuration and an explicit date, and returns eligibility, period ID, target date, schedule mode and reason. Registry access and execution decisions remain in DriverEvaluator. The pure calculation is covered by Pester tests in tests/HPDCFScheduling.Tests.ps1, which run as a pull request check.
+
 See [Configuration](configuration.md) for all values and defaults. Monthly schedules support multiple weekday occurrences through `WeeksOfMonth`, for example `1,3`, and `-1` represents the last occurrence.
 
 `RunOnOrAfter=1` enables catch-up. If a later configured occurrence has already been reached, it supersedes an older missed occurrence.
+
+Weekly period IDs use the ISO week number and ISO week-year so the first week around a calendar-year boundary cannot reuse an earlier period ID from the same calendar year. The calculation does not use the .NET `ISOWeek` class, so it also runs under Windows PowerShell 5.1 on .NET Framework. CI runs the Pester suite under both PowerShell 7 and Windows PowerShell 5.1.
 
 ## `-ForceRun`
 
@@ -58,7 +68,7 @@ See [Configuration](configuration.md) for all values and defaults. Monthly sched
 DriverEvaluator.ps1 -ForceRun
 ```
 
-Bypasses framework enablement, schedule eligibility and an existing success marker for the current occurrence. `ExcludeSoftPaqs` remains enforced.
+Bypasses framework enablement, schedule eligibility and an existing success marker for the current occurrence. `ExcludeSoftPaqs` remains enforced. If the current-period snapshot is referenced by a pending deployment handoff, ForceRun skips evaluation and logs the reason so it cannot replace the frozen deployment input.
 
 ## Snapshot contract
 
@@ -88,7 +98,9 @@ The manifest records the full HPIA file version actually used for evaluation in 
 
 A complete successful snapshot requires the matching `.manifest.json`, `.splist.txt`, and `.success` files. The SPList freezes the exact SoftPaq IDs evaluated at that point in time; DriverDeployer does not replace them with newer recommendations later.
 
-Occurrence suffixes include `W1` (first), `W3` (third), and `WL` (last). The latest six snapshot artifact groups are retained by default, including any matching `.deployed` completion marker.
+Occurrence suffixes include `W1` (first), `W3` (third), and `WL` (last). The latest six snapshot artifact groups are retained by default, including any matching `.deployed` completion marker. Groups are ordered by timestamps recorded in manifests and success/failure markers, with file modification time as a fallback. Failed-only periods are included in retention and are removed when they age out. Any snapshot referenced by a pending deployment handoff is protected even when it falls outside the normal retention count.
+
+When `MonthMode=Specific`, `SpecificMonths` must contain at least one month from 1 through 12. An empty list is treated as invalid configuration, logged as an error, and stops evaluation instead of silently remaining ineligible forever.
 
 ## Logging
 
@@ -99,6 +111,8 @@ C:\HPIA\IAReport\DriverEvaluator-<ComputerName>.log
 ```
 
 The log records the HPIA release-check result and the full HPIA file version actually used for evaluation. A completed evaluation ends with a machine-readable `SUMMARY|...` record including component version, recommendation counts, total duration, HPIA duration and HPIA exit code.
+
+The shared HPDCFLogging module separates each appended run with two blank lines. DriverEvaluator and DriverDeployer continue to write to separate component log files.
 
 ## Relationship to DriverDeployer
 

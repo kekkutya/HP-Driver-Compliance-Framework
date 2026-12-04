@@ -1,6 +1,6 @@
 # Konfigurációs referencia
 
-Ez a dokumentum a HP-DCF v1.0.11 effektív konfigurációs modelljét írja le.
+Ez a dokumentum a HP-DCF v1.0.24 effektív konfigurációs modelljét írja le.
 
 ## Precedencia és alapértelmezetten tiltott működés
 
@@ -24,9 +24,9 @@ HKLM\SOFTWARE\HPDriverComplianceFramework
 | Érték | Típus | Beépített alapérték | Jelentés |
 |---|---|---:|---|
 | `Enabled` | `REG_DWORD` | `0` / False | A normál végrehajtás globális kapcsolója. Érvényes: `0`, `1`. |
-| `ExcludeSoftPaqs` | `REG_SZ` | üres | Vesszővel elválasztott numerikus SoftPaq ID-k `sp` prefix nélkül, pl. `173791,174001`. |
+| `ExcludeSoftPaqs` | `REG_SZ` | üres | Vesszővel elválasztott numerikus SoftPaq ID-k. Opcionális, kis- és nagybetűtől független `sp` prefix is megadható; a bejegyzések elején és végén lévő szóközök levágódnak, az üres elemek kimaradnak, az ismétlődések törlődnek. Példa: `sp173791, 174001`. |
 
-Az `ExcludeSoftPaqs` két ponton érvényesül: a DriverEvaluator a snapshot rögzítése előtt kiszűri ezeket, a DriverDeployer pedig Normal/`-ForceRun` telepítés előtt újra alkalmazza az aktuális listát. Így egy már rögzített snapshot SoftPaqja később is blokkolható. A `-ForceAll` szándékosan megkerüli a kizárási listát.
+Az `ExcludeSoftPaqs` két ponton érvényesül: a DriverEvaluator a snapshot rögzítése előtt kiszűri ezeket, a DriverDeployer pedig Normal/`-ForceRun` telepítés előtt újra alkalmazza az aktuális listát. Így egy már rögzített snapshot SoftPaqja később is blokkolható. A `-ForceAll` szándékosan megkerüli a kizárási listát. Mindkét komponens ugyanazt a feldolgozót használja, amely normalizálás után elutasítja a nem numerikus, nem üres elemeket.
 
 ## DriverEvaluator beállítások
 
@@ -38,7 +38,7 @@ HKLM\SOFTWARE\HPDriverComplianceFramework\DriverEvaluator
 |---|---|---|---|
 | `ScheduleMode` | `REG_SZ` | `Monthly` | `Monthly` vagy `Weekly`. |
 | `MonthMode` | `REG_SZ` | `All` | `All`, `Even`, `Odd`, `Specific`. |
-| `SpecificMonths` | `REG_SZ` | üres | Hónapok `1..12`, vesszővel elválasztva; `MonthMode=Specific` mellett. |
+| `SpecificMonths` | `REG_SZ` | üres | Vesszővel elválasztott `1..12` hónapok; `MonthMode=Specific` esetén kötelező és nem lehet üres. |
 | `WeeksOfMonth` | `REG_SZ` | `3` | A konfigurált hétköznap hónapon belüli előfordulásai: `1..5`; `-1` = utolsó. |
 | `WeekParity` | `REG_SZ` | `All` | Heti szűrés: `All`, `Even`, `Odd`. |
 | `DayOfWeek` | `REG_SZ` | `Wednesday` | `Monday` ... `Sunday`. |
@@ -65,6 +65,8 @@ RunOnOrAfter = 1
 ```
 
 Több havi előfordulás esetén a snapshot az adott előforduláshoz kötött (`W1`, `W3`, `WL`). Engedélyezett pótlás mellett egy már elért újabb előfordulás felülírja a régebbi elmulasztott előfordulást.
+
+Üres vagy érvénytelen `SpecificMonths` lista `MonthMode=Specific` mellett konfigurációs hiba. A DriverEvaluator kilépés előtt a saját naplófájljába írja a hibát.
 
 ## DriverDeployer beállítások
 

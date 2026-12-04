@@ -1,8 +1,8 @@
 {
-  "FrameworkVersion": "1.0.11",
+  "FrameworkVersion": "1.0.24",
   "Components": {
-    "DriverEvaluator": "1.0.5",
-    "DriverDeployer": "1.0.7"
+    "DriverEvaluator": "1.0.14",
+    "DriverDeployer": "1.0.19"
   },
   "Artifacts": {
     "AdministrativeTemplate": "1.0.1"

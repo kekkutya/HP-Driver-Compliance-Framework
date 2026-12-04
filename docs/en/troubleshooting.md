@@ -52,7 +52,7 @@ Review:
 C:\HPIA\IAReport\DriverDeployer-<ComputerName>.log
 ```
 
-Common `Reason` values include `FrameworkDisabled`, `DriverDeployerDisabled`, `NoValidSnapshot`, `NoRecommendations`, `AlreadyDeployed`, `RingNotEligible`, `NoApplicableSoftPaqs`, `PSADTBusy`, `NoInternetConnection`, `DeploymentActive`, and `DeferredResume` for a resumed deployment start.
+Common `Reason` values include `FrameworkDisabled`, `DriverDeployerDisabled`, `NoValidSnapshot`, `NoRecommendations`, `AlreadyDeployed`, `RingNotEligible`, `NoApplicableSoftPaqs`, `PSADTBusy`, `NoInternetConnection`, `HPIAExecutionBusy`, `DeploymentActive`, `DeploymentRetryLimitReached`, `RetryStateInvalid`, and `DeferredResume` for a resumed deployment start, DeferredSnapshotUnavailable while a source snapshot is missing, and DeferredSnapshotExpired when stale defer state is cleared after 24 hours.
 
 ## Deferred deployment
 
@@ -62,7 +62,7 @@ Check the DriverDeployment PSADT defer namespace:
 HKLM\SOFTWARE\PSAppDeployToolkit\DeferHistory
 ```
 
-When matching defer state exists, DriverDeployer first checks the persisted handoff snapshot. If that snapshot already has a matching `.deployed` marker, the stale defer and handoff state are cleared with `AlreadyDeployed`. Otherwise the deferred deployment resumes before selecting a new snapshot. If another PSADT process is active, resume is deferred to a later framework execution.
+When matching defer state exists, DriverDeployer first checks the persisted handoff snapshot. If that snapshot already has a matching `.deployed` marker, the stale defer and handoff state are cleared with `AlreadyDeployed`. Otherwise the deferred deployment resumes before selecting a new snapshot. Before resume, the original frozen snapshot is reopened and filtered again using the current `ExcludeSoftPaqs` value. If all SoftPaqs are now excluded, defer and handoff state are cleared without a `.deployed` marker. If another PSADT process is active, resume is deferred to a later framework execution.
 
 ## Deployment handoff
 
@@ -76,9 +76,16 @@ Relevant files:
 Deployment.request.json
 Deployment.splist.txt
 Deployment.active
+Deployment.retry.json
 ```
 
-`Deployment.active` without matching defer state blocks a new Normal/ForceRun deployment and should be investigated rather than deleted blindly.
+An active flag without defer state is automatically recovered only if its `CreatedAt` value is valid, at least 24 hours old, and no PSADT process is running. The stale handoff files are then removed. A missing, invalid, or future timestamp fails closed and leaves the state for investigation. A defer state prevents active-flag recovery. If a deferred source snapshot remains unavailable and the original request is at least 24 hours old, DriverDeployer clears its defer and handoff state only when no PSADT process is running.
+
+## Configuration errors and timeouts
+
+Invalid DriverEvaluator registry configuration is written as an `ERROR` entry to the Evaluator log before the script exits. In `MonthMode=Specific`, an empty `SpecificMonths` list is rejected explicitly instead of returning a normal ineligible schedule result.
+
+DriverDeployer and DriverEvaluator serialize their HPIA operations with a shared mutex. DriverDeployment also acquires that mutex immediately before starting HPIA and waits up to 90 minutes. If mutex acquisition times out, it clears the defer and handoff state so the snapshot can be retried. DriverDeployment's 90-minute timeout includes HPIA child processes. Each HPIA start increments the persistent snapshot attempt count in `C:\HPIA\IAReport\Deployment\Deployment.retry.json`; normal automatic starts stop after three attempts. A new snapshot gets a fresh count. An explicit `ForceRun` bypasses the cap. `DeploymentRetryLimitReached` means the current snapshot reached the cap; `RetryStateInvalid` means automatic deployment stopped because the saved attempt record could not be validated. On timeout, the log includes the frozen SoftPaq list and recent HPIA debug output when available, but this output may not identify the exact active SoftPaq. Process-tree stop attempts are throttled after the first five tries; if the tree cannot be confirmed stopped, the mutex remains held to prevent another HP-DCF HPIA run. The Scheduled Task's four-hour limit does not supervise the detached PSADT process. Manual intervention or a reboot may be required if a process cannot be stopped.
 
 ## Exclusions
 

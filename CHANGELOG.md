@@ -6,6 +6,31 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 
 ## [Unreleased]
 
+## [1.0.24] - 2026-12-04
+
+This production release consolidates the validated development changes since the previous PROD release, 1.0.11.
+
+### Added
+
+- Added shared modules for HPIA lifecycle and report handling, structured logging, scheduling, configuration, and state management.
+- Added Pester coverage for scheduling, exclusions, snapshot and retry state, HPIA reports, timeout process handling, and PSADT asynchronous process compatibility.
+- Added pull request test workflows for PowerShell 7 and Windows PowerShell 5.1.
+
+### Changed
+
+- Moved schedule calculation to an input-driven module and integrated shared modules into installation, repair, release validation, and bilingual documentation.
+- Centralized SoftPaq exclusion handling, applied current exclusions again during deferred resume, and used atomic writes for deployment SoftPaq lists.
+- Serialized HPIA execution, bounded deployment process trees to 90 minutes, and capped automatic snapshot attempts at three while retaining a ForceRun override.
+- Protected pending deployment snapshots from replacement and retention, added recovery for stale deployment state, and improved timeout diagnostics.
+- Included CHANGELOG.md and validation for all required runtime modules in the release package.
+- Made documentation version synchronization validate the correct repository-specific release badge in both DEV and PROD.
+
+### Fixed
+
+- Corrected weekly scheduling to use the ISO week-year and reject invalid empty month selections.
+- Hardened snapshot retention and recovery, early error logging, corrupted-report diagnostics, and HPIA process-tree timeout handling.
+- Corrected the asynchronous PSADT HPIA launch to use supported parameters and classify the completed process exit code, including reboot-required outcomes.
+
 ## [1.0.11] - 2026-09-18
 
 ### Fixed
@@ -149,7 +174,8 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 
 Earlier `0.x` tags represent pre-1.0 development milestones and are not individually documented here.
 
-[Unreleased]: https://github.com/kekkutya/HP-Driver-Compliance-Framework/compare/v1.0.11...HEAD
+[Unreleased]: https://github.com/kekkutya/HP-Driver-Compliance-Framework/compare/v1.0.24...HEAD
+[1.0.24]: https://github.com/kekkutya/HP-Driver-Compliance-Framework/releases/tag/v1.0.24
 [1.0.11]: https://github.com/kekkutya/HP-Driver-Compliance-Framework/releases/tag/v1.0.11
 [1.0.10]: https://github.com/kekkutya/HP-Driver-Compliance-Framework/releases/tag/v1.0.10
 [1.0.9]: https://github.com/kekkutya/HP-Driver-Compliance-Framework/releases/tag/v1.0.9

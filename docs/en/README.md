@@ -1,6 +1,6 @@
 # HP Driver Compliance Framework Documentation
 
-This directory contains the canonical English technical documentation for **HP Driver Compliance Framework (HP-DCF) v1.0.11**.
+This directory contains the canonical English technical documentation for **HP Driver Compliance Framework (HP-DCF) v1.0.24**.
 
 The framework separates HP update evaluation from deployment:
 
