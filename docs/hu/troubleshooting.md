@@ -16,6 +16,15 @@ Get-ScheduledTask -TaskName "HP Driver Compliance Framework"
 Get-ScheduledTaskInfo -TaskName "HP Driver Compliance Framework"
 ```
 
+A várt task `SYSTEM` fiókban, `Highest` jogosultsággal fut, és két egymás utáni `powershell.exe` műveletet tartalmaz: előbb az Evaluatort, majd a Deployert. A példánykezelés `IgnoreNew`, a futásidő-korlát négy óra. Ellenőrzés:
+
+```powershell
+(Get-ScheduledTask -TaskName "HP Driver Compliance Framework").Actions |
+    Select-Object Execute, Argument
+(Get-ScheduledTask -TaskName "HP Driver Compliance Framework").Settings |
+    Select-Object MultipleInstances, ExecutionTimeLimit
+```
+
 ## Nincs új Evaluator-napló
 
 Ez lehet teljesen normális. Letiltott framework, nem jogosult ütemezés vagy már meglévő aktuális `.success` jelzőfájl esetén az Evaluator szándékosan a naplózási és egyéb I/O-műveletek előtt, minimális erőforrás-ráfordítással kilép.
@@ -32,7 +41,7 @@ C:\HPIA\Automation\DriverEvaluator.ps1 -ForceRun
 Get-ChildItem "C:\HPIA\IAReport\Snapshots"
 ```
 
-Teljes sikeres snapshot: egymáshoz tartozó `.manifest.json`, `.splist.txt` és `.success` fájl. A 0 ajánlást tartalmazó snapshot is érvényes; ilyenkor a Deployer `NoRecommendations` eredménnyel, PSADT indítása nélkül kilép. Az egyező `Evaluation-<period>.deployed` marker azt rögzíti, hogy a snapshot már sikeres vagy újraindítást igénylő telepítési végállapotot ért el; a későbbi Normal futások `AlreadyDeployed` eredménnyel, PSADT indítása nélkül lépnek ki.
+Teljes sikeres snapshot: egymáshoz tartozó `.manifest.json`, `.splist.txt` és `.success` fájl. Sikertelen próbálkozáskor `.failed` marker jelöli az adott időszakot; a retention ezeket a csak-hiba csoportokat is figyelembe veszi. A 0 ajánlást tartalmazó snapshot is érvényes; ilyenkor a Deployer `NoRecommendations` eredménnyel, PSADT indítása nélkül kilép. Az egyező `Evaluation-<period>.deployed` marker azt rögzíti, hogy a snapshot már sikeres vagy újraindítást igénylő telepítési végállapotot ért el; a későbbi Normal futások `AlreadyDeployed` eredménnyel, PSADT indítása nélkül lépnek ki.
 
 ## A Deployer NoAction eredményének okai
 
@@ -42,7 +51,7 @@ Napló:
 C:\HPIA\IAReport\DriverDeployer-<ComputerName>.log
 ```
 
-Gyakori okok: `FrameworkDisabled`, `DriverDeployerDisabled`, `NoValidSnapshot`, `NoRecommendations`, `AlreadyDeployed`, `RingNotEligible`, `NoApplicableSoftPaqs`, `PSADTBusy`, `NoInternetConnection`, `DeploymentActive`.
+Gyakori okok: `FrameworkDisabled`, `DriverDeployerDisabled`, `NoValidSnapshot`, `NoRecommendations`, `AlreadyDeployed`, `RingNotEligible`, `NoApplicableSoftPaqs`, `PSADTBusy`, `NoInternetConnection`, `HPIAExecutionBusy`, `DeploymentActive`, `DeploymentRetryLimitReached`, `RetryStateInvalid`, `DeferredResume`.
 
 ## Elhalasztott telepítés
 
@@ -50,7 +59,7 @@ Gyakori okok: `FrameworkDisabled`, `DriverDeployerDisabled`, `NoValidSnapshot`, 
 HKLM\SOFTWARE\PSAppDeployToolkit\DeferHistory
 ```
 
-A DriverDeploymenthez tartozó elhalasztási állapot esetén a Deployer először ellenőrzi a megőrzött átadáshoz tartozó snapshotot. Ha ehhez már egyező `.deployed` marker tartozik, az elavult defer- és átadási állapot `AlreadyDeployed` eredménnyel törlődik. Egyébként az elhalasztott telepítés folytatása elsőbbséget élvez az új snapshot feldolgozásával szemben. Másik aktív PSADT mellett a folytatást későbbre halasztja.
+A DriverDeploymenthez tartozó elhalasztási állapot esetén a Deployer először ellenőrzi a megőrzött átadáshoz tartozó snapshotot. Ha ehhez már egyező `.deployed` marker tartozik, az elavult defer- és átadási állapot `AlreadyDeployed` eredménnyel törlődik. Egyébként a folytatás megelőzi az új snapshot feldolgozását. Indítás előtt az eredeti rögzített snapshotot az execution ID alapján újra megnyitja, majd az aktuális `ExcludeSoftPaqs` listával ismét szűri. Ha minden SoftPaq kizárt, törli a defer- és átadási állapotot `.deployed` marker írása nélkül. Másik aktív PSADT mellett későbbre halasztja.
 
 ## Telepítési átadás
 
@@ -58,13 +67,34 @@ A DriverDeploymenthez tartozó elhalasztási állapot esetén a Deployer elősz�
 C:\HPIA\IAReport\Deployment\Deployment.request.json
 C:\HPIA\IAReport\Deployment\Deployment.splist.txt
 C:\HPIA\IAReport\Deployment\Deployment.active
+C:\HPIA\IAReport\Deployment\Deployment.retry.json
 ```
 
-A DriverDeploymenthez tartozó elhalasztási állapot nélküli `Deployment.active` blokkolja az új Normal/ForceRun telepítést; ezt nem célszerű ellenőrzés nélkül törölni.
+A defer állapot nélküli aktív jelzőt csak akkor állítja helyre automatikusan, ha érvényes `CreatedAt` időbélyege legalább 24 órás, és PSADT folyamat sem fut. Ekkor a régi átadási fájlok is törlődnek. A defer állapot megakadályozza az aktív jelző helyreállítását. Ha egy függő snapshot továbbra sem található, az eredeti kérés legalább 24 órás, és PSADT sem fut, a Deployer törli a defer- és átadási állapotot, majd DeferredSnapshotExpired indokkal kilép. Hiányzó, hibás vagy jövőbeli időbélyeg esetén az állapotot kivizsgálásig megőrzi.
+
+## Konfigurációs hibák és időkorlátok
+
+Az érvénytelen DriverEvaluator registry-konfiguráció `ERROR` bejegyzésként bekerül az Evaluator logba a kilépés előtt. `MonthMode=Specific` esetén az üres `SpecificMonths` lista explicit konfigurációs hiba.
+
+A DriverDeployer és a DriverEvaluator közös mutexszel szerializálja a HPIA-műveleteit. A DriverDeployment közvetlenül a HPIA indítása előtt ugyanezt a mutexet szerzi meg, legfeljebb 90 perces várakozással. Ha a mutex megszerzése túllépi a korlátot, törli a defer- és handoff-állapotot, hogy a snapshot újrapróbálható legyen. A DriverDeployment 90 perces időkorlátja a HPIA gyermekfolyamatait is magában foglalja. Minden HPIA-indítás növeli a snapshothoz tartozó tartós próbák számát a `C:\HPIA\IAReport\Deployment\Deployment.retry.json` fájlban; normál automatikus futás egy snapshotot legfeljebb háromszor indít. Az új snapshot új számlálót kap, a kifejezett `ForceRun` felülbírálja a korlátot. A `DeploymentRetryLimitReached` azt jelenti, hogy az aktuális snapshot elérte a próbakeretet; a `RetryStateInvalid` azt, hogy az automatikus telepítés nem tudta validálni a mentett próbanyilvántartást. Timeoutkor a napló tartalmazza a rögzített SoftPaq-listát és – ha elérhető – a HPIA debug napló friss sorait; ezek nem feltétlenül azonosítják pontosan a futó SoftPaqot. Az első öt folyamatleállítási kísérlet után a kísérleteket ritkítja. Ha nem igazolható a folyamatfa leállása, megtartja a mutexet, hogy ne induljon párhuzamos HP-DCF HPIA-művelet. A Scheduled Task négyórás korlátja nem felügyeli a külön indított PSADT-folyamatot. Ha a folyamatot nem lehet leállítani, kézi beavatkozásra vagy újraindításra lehet szükség.
 
 ## Ring
 
-Ha a registryben nincs `BroadDelayDays`, a beépített alapérték 21 nap. A tényleges késleltetés és a számított `Ring eligible at` időpont a Deployer naplójában látszik.
+```powershell
+Get-ItemProperty "HKLM:\SOFTWARE\HPDriverComplianceFramework\DriverDeployer" |
+    Select-Object Enabled, Ring, BroadDelayDays
+```
+
+Ha a registryben nincs `BroadDelayDays`, a beépített alapérték 21 nap. A Pilot azonnal telepítésre jogosult; a Broad a sikeres snapshot időbélyege és a késleltetés után. A tényleges beállítás és a számított `Ring eligible at` időpont a Deployer naplójában látszik.
+
+## SoftPaq kizárások
+
+```powershell
+Get-ItemProperty "HKLM:\SOFTWARE\HPDriverComplianceFramework" |
+    Select-Object Enabled, ExcludeSoftPaqs
+```
+
+Az Evaluator a snapshot létrehozása előtt szűr. A Deployer Normal/ForceRun módban közvetlenül az átadás előtt ismét ellenőriz, és az elhalasztott folytatás előtt is az aktuális listát alkalmazza. A `-ForceAll` szándékosan megkerüli a kizárásokat.
 
 ## HPIA kilépési kódok
 

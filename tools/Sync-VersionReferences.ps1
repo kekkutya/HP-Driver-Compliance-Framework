@@ -55,11 +55,48 @@ function New-VersionRule {
     }
 }
 
+$RepositoryIdentifier = [string]$env:GITHUB_REPOSITORY
+if ([string]::IsNullOrWhiteSpace($RepositoryIdentifier)) {
+    $RepositoryIdentifier = Split-Path $RepositoryRoot -Leaf
+}
+else {
+    $RepositoryIdentifier = ($RepositoryIdentifier.TrimEnd('/') -split '/')[-1]
+}
+
+$RepositoryIdentifier = $RepositoryIdentifier -replace '\.git$', ''
+
+switch ($RepositoryIdentifier) {
+    "HP-Driver-Compliance-Framework-Dev" {
+        $ReleaseBadgePattern =
+            '^  <a href="https://github.com/kekkutya/HP-Driver-Compliance-Framework-Dev/releases/latest"><img src="https://img.shields.io/badge/DEV%20Release-v[0-9]+[.][0-9]+[.][0-9]+-0078D4[?]logo=github&logoColor=white" alt="DEV release v[0-9]+[.][0-9]+[.][0-9]+"></a>\r?$'
+
+        $ReleaseBadgeReplacement =
+            '  <a href="https://github.com/kekkutya/HP-Driver-Compliance-Framework-Dev/releases/latest"><img src="https://img.shields.io/badge/DEV%20Release-v' +
+            $FrameworkVersion +
+            '-0078D4?logo=github&logoColor=white" alt="DEV release v' +
+            $FrameworkVersion +
+            '"></a>'
+    }
+    "HP-Driver-Compliance-Framework" {
+        $ReleaseBadgePattern =
+            '^  <a href="https://github\.com/kekkutya/HP-Driver-Compliance-Framework/releases/latest"><img src="https://img\.shields\.io/github/v/release/kekkutya/HP-Driver-Compliance-Framework[?]label=Release" alt="Latest release"></a>\r?$'
+
+        $ReleaseBadgeReplacement =
+            '  <a href="https://github.com/kekkutya/HP-Driver-Compliance-Framework/releases/latest"><img src="https://img.shields.io/github/v/release/kekkutya/HP-Driver-Compliance-Framework?label=Release" alt="Latest release"></a>'
+    }
+    default {
+        throw "Could not determine supported repository release badge style from [$RepositoryIdentifier]."
+    }
+}
+
+$ReleaseBadgeRule = New-VersionRule -Pattern $ReleaseBadgePattern -Replacement $ReleaseBadgeReplacement
+
 $Documents = @(
     @{
         Path = "README.md"
         Rules = @(
             New-VersionRule -Pattern '^Current baseline: \*\*Framework [^*]+\*\*, \*\*DriverEvaluator [^*]+\*\*, \*\*DriverDeployer [^*]+\*\*\.\r?$' -Replacement "Current baseline: **Framework $FrameworkVersion**, **DriverEvaluator $DriverEvaluatorVersion**, **DriverDeployer $DriverDeployerVersion**."
+            $ReleaseBadgeRule
         )
     }
     @{

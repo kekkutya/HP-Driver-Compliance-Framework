@@ -1,0 +1,70 @@
+name: PowerShell Tests
+
+on:
+  pull_request:
+    branches:
+      - main
+  push:
+    branches:
+      - main
+
+permissions:
+  contents: read
+
+jobs:
+  unit-tests:
+    name: HP-DCF Pester tests
+    runs-on: windows-latest
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v6
+
+      - name: Install Pester
+        shell: pwsh
+        run: |
+          Install-Module -Name Pester -RequiredVersion 6.1.0 -Repository PSGallery -Scope CurrentUser -Force -SkipPublisherCheck
+          Import-Module -Name Pester -RequiredVersion 6.1.0 -Force
+
+          $pesterVersion = (Get-Module -Name Pester).Version
+
+          if ($pesterVersion -ne [version]'6.1.0') {
+              throw "Expected Pester 6.1.0, found [$pesterVersion]."
+          }
+
+          Write-Host "Pester version verified: $pesterVersion"
+
+      - name: Run Pester tests
+        shell: pwsh
+        run: |
+          Import-Module -Name Pester -RequiredVersion 6.1.0 -Force
+          Invoke-Pester -Path '.\tests' -CI -Output Detailed
+
+  windows-powershell-5-1:
+    name: HP-DCF Pester tests (Windows PowerShell 5.1)
+    runs-on: windows-latest
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v6
+
+      - name: Install Pester 5 for Windows PowerShell
+        shell: powershell
+        run: |
+          [Net.ServicePointManager]::SecurityProtocol = [Net.SecurityProtocolType]::Tls12
+          Install-Module -Name Pester -RequiredVersion 5.6.1 -Repository PSGallery -Scope CurrentUser -Force -SkipPublisherCheck
+          Import-Module -Name Pester -RequiredVersion 5.6.1 -Force
+
+          $pesterVersion = (Get-Module -Name Pester).Version
+
+          if ($pesterVersion -ne [version]'5.6.1') {
+              throw "Expected Pester 5.6.1, found [$pesterVersion]."
+          }
+
+          Write-Host "Pester version verified: $pesterVersion"
+
+      - name: Run Pester tests under Windows PowerShell 5.1
+        shell: powershell
+        run: |
+          Import-Module -Name Pester -RequiredVersion 5.6.1 -Force
+          Invoke-Pester -Path '.\tests' -CI -Output Detailed

@@ -97,7 +97,7 @@ $adtSession = @{
     AppSuccessExitCodes = @(0)
     AppRebootExitCodes = @(1641, 3010)
     AppProcessesToClose = @()  # Example: @('excel', @{ Name = 'winword'; Description = 'Microsoft Word' })
-    AppScriptVersion = '1.0.0'
+    AppScriptVersion = '__FRAMEWORK_VERSION__'
     AppScriptDate = '2026-08-22'
     AppScriptAuthor = 'Zoltan Elias'
     RequireAdmin = $true
@@ -448,12 +448,17 @@ function Register-HPDCFFrameworkTask
     $TaskName = 'HP Driver Compliance Framework'
     $EvaluatorScript = 'C:\HPIA\Automation\DriverEvaluator.ps1'
     $DeployerScript = 'C:\HPIA\Automation\DriverDeployer.ps1'
+    $HPIALifecycleModule = 'C:\HPIA\Automation\HPIALifecycle.psm1'
+    $HPDCFLoggingModule = 'C:\HPIA\Automation\HPDCFLogging.psm1'
+    $HPDCFSchedulingModule = 'C:\HPIA\Automation\HPDCFScheduling.psm1'
+    $HPDCFConfigurationModule = 'C:\HPIA\Automation\HPDCFConfiguration.psm1'
+    $HPDCFStateManagementModule = 'C:\HPIA\Automation\HPDCFStateManagement.psm1'
 
-    foreach ($RequiredScript in @($EvaluatorScript, $DeployerScript))
+    foreach ($RequiredDependency in @($EvaluatorScript, $DeployerScript, $HPIALifecycleModule, $HPDCFLoggingModule, $HPDCFSchedulingModule, $HPDCFConfigurationModule, $HPDCFStateManagementModule))
     {
-        if (-not (Test-Path -LiteralPath $RequiredScript -PathType Leaf))
+        if (-not (Test-Path -LiteralPath $RequiredDependency -PathType Leaf))
         {
-            throw "Scheduled task source script was not found: $RequiredScript"
+            throw "Scheduled task dependency was not found: $RequiredDependency"
         }
     }
 
@@ -477,6 +482,7 @@ function Register-HPDCFFrameworkTask
 
     $Settings = New-ScheduledTaskSettingsSet `
         -MultipleInstances IgnoreNew `
+        -ExecutionTimeLimit (New-TimeSpan -Hours 4) `
         -StartWhenAvailable `
         -AllowStartIfOnBatteries `
         -DontStopIfGoingOnBatteries
@@ -501,7 +507,43 @@ function Register-HPDCFFrameworkTask
         throw "Scheduled task [$TaskName] was registered with an unexpected action count: $($RegisteredTask.Actions.Count)"
     }
 
-    Write-ADTLogEntry -Message "Scheduled task registered successfully: [$TaskName]. Trigger: any user logon + 3 minutes. Actions: DriverEvaluator -> DriverDeployer. Principal: SYSTEM/Highest."
+    $RegisteredExecutionTimeLimit = $RegisteredTask.Settings.ExecutionTimeLimit
+    $RegisteredExecutionTimeLimitSpan = $null
+
+    if ($RegisteredExecutionTimeLimit -is [timespan])
+    {
+        $RegisteredExecutionTimeLimitSpan = $RegisteredExecutionTimeLimit
+    }
+    elseif (-not [string]::IsNullOrWhiteSpace([string]$RegisteredExecutionTimeLimit))
+    {
+        try
+        {
+            $RegisteredExecutionTimeLimitSpan = [System.Xml.XmlConvert]::ToTimeSpan(
+                [string]$RegisteredExecutionTimeLimit
+            )
+        }
+        catch
+        {
+            try
+            {
+                $RegisteredExecutionTimeLimitSpan = [timespan]::Parse(
+                    [string]$RegisteredExecutionTimeLimit,
+                    [Globalization.CultureInfo]::InvariantCulture
+                )
+            }
+            catch
+            {
+                $RegisteredExecutionTimeLimitSpan = $null
+            }
+        }
+    }
+
+    if ($RegisteredExecutionTimeLimitSpan -ne [timespan]::FromHours(4))
+    {
+        throw "Scheduled task [$TaskName] has an unexpected execution time limit: [$RegisteredExecutionTimeLimit]"
+    }
+
+    Write-ADTLogEntry -Message "Scheduled task registered successfully: [$TaskName]. Trigger: any user logon + 3 minutes. Actions: DriverEvaluator -> DriverDeployer. Principal: SYSTEM/Highest. Execution time limit: 4 hours."
 }
 
 function Unregister-HPDCFFrameworkTask
@@ -523,6 +565,43 @@ function Unregister-HPDCFFrameworkTask
     Write-ADTLogEntry -Message "Removing scheduled task: [$TaskName]."
     Unregister-ScheduledTask -TaskName $TaskName -Confirm:$false -ErrorAction Stop
     Write-ADTLogEntry -Message "Scheduled task removed successfully: [$TaskName]."
+}
+
+function Copy-HPDCFSharedModules
+{
+    [CmdletBinding()]
+    param
+    (
+        [Parameter(Mandatory)]
+        [string]$DestinationPath
+    )
+
+    $AutomationSource = Join-Path -Path $adtSession.DirSupportFiles -ChildPath 'Automation'
+    $AutomationDestination = Join-Path -Path $DestinationPath -ChildPath 'Automation'
+
+    if (-not (Test-Path -LiteralPath $AutomationDestination -PathType Container))
+    {
+        New-ADTFolder -LiteralPath $AutomationDestination
+    }
+
+    foreach ($ModuleName in @('HPIALifecycle.psm1', 'HPDCFLogging.psm1', 'HPDCFScheduling.psm1', 'HPDCFConfiguration.psm1', 'HPDCFStateManagement.psm1'))
+    {
+        $ModuleSource = Join-Path -Path $AutomationSource -ChildPath $ModuleName
+        $ModuleDestination = Join-Path -Path $AutomationDestination -ChildPath $ModuleName
+
+        if (-not (Test-Path -LiteralPath $ModuleSource -PathType Leaf))
+        {
+            throw "Required HP-DCF shared module was not found in SupportFiles: $ModuleSource"
+        }
+
+        Write-ADTLogEntry -Message "Installing HP-DCF shared module before automation scripts: [$ModuleDestination]."
+        Copy-ADTFile -Path $ModuleSource -Destination $ModuleDestination -ErrorAction Stop
+
+        if (-not (Test-Path -LiteralPath $ModuleDestination -PathType Leaf))
+        {
+            throw "HP-DCF shared module was not installed: $ModuleDestination"
+        }
+    }
 }
 
 function Install-ADTDeployment
@@ -595,6 +674,7 @@ function Install-ADTDeployment
         New-ADTFolder -Path $DestinationPath
         Write-ADTLogEntry -Message "Created destination folder: [$DestinationPath]."
     }
+    Copy-HPDCFSharedModules -DestinationPath $DestinationPath
     $SupportFolders = Get-ChildItem -Path $adtSession.DirSupportFiles -Directory -ErrorAction Stop
     foreach ($Folder in $SupportFolders)
     {
@@ -769,6 +849,7 @@ function Repair-ADTDeployment
         New-ADTFolder -Path $DestinationPath
         Write-ADTLogEntry -Message "Created destination folder: [$DestinationPath]."
     }
+    Copy-HPDCFSharedModules -DestinationPath $DestinationPath
     $SupportFolders = Get-ChildItem -Path $adtSession.DirSupportFiles -Directory -ErrorAction Stop
     foreach ($Folder in $SupportFolders)
     {

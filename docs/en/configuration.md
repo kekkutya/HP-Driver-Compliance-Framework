@@ -1,6 +1,6 @@
 # Configuration Reference
 
-This document describes the effective configuration model of HP-DCF v1.0.11.
+This document describes the effective configuration model of HP-DCF v1.0.24.
 
 ## Precedence and fail-closed defaults
 
@@ -26,9 +26,9 @@ HKLM\SOFTWARE\HPDriverComplianceFramework
 | Value | Type | Built-in default | Description |
 |---|---|---:|---|
 | `Enabled` | `REG_DWORD` | `0` / False | Global normal-execution switch. Valid values: `0`, `1`. |
-| `ExcludeSoftPaqs` | `REG_SZ` | empty | Comma-separated numeric SoftPaq IDs without the `sp` prefix, for example `173791,174001`. |
+| `ExcludeSoftPaqs` | `REG_SZ` | empty | Comma-separated numeric SoftPaq IDs. An optional case-insensitive `sp` prefix is accepted; leading and trailing whitespace is trimmed, empty entries are ignored, and duplicates are removed. For example, `sp173791, 174001`. |
 
-`ExcludeSoftPaqs` is enforced twice: DriverEvaluator removes matching recommendations before committing the snapshot, and DriverDeployer re-applies the current list immediately before a Normal or `-ForceRun` deployment. This allows a SoftPaq that is already present in a frozen snapshot to be centrally blocked later. `-ForceAll` intentionally bypasses exclusions.
+`ExcludeSoftPaqs` is enforced twice: DriverEvaluator removes matching recommendations before committing the snapshot, and DriverDeployer re-applies the current list immediately before a Normal or `-ForceRun` deployment. This allows a SoftPaq that is already present in a frozen snapshot to be centrally blocked later. `-ForceAll` intentionally bypasses exclusions. Both components use the same parser, which rejects any non-empty entry that is not numeric after normalization.
 
 ## DriverEvaluator settings
 
@@ -42,7 +42,7 @@ HKLM\SOFTWARE\HPDriverComplianceFramework\DriverEvaluator
 |---|---|---|---|
 | `ScheduleMode` | `REG_SZ` | `Monthly` | `Monthly` or `Weekly`. |
 | `MonthMode` | `REG_SZ` | `All` | Monthly month filter: `All`, `Even`, `Odd`, `Specific`. |
-| `SpecificMonths` | `REG_SZ` | empty | Comma-separated month numbers `1..12`; used with `MonthMode=Specific`. |
+| `SpecificMonths` | `REG_SZ` | empty | Comma-separated month numbers `1..12`; required and non-empty with `MonthMode=Specific`. |
 | `WeeksOfMonth` | `REG_SZ` | `3` | Comma-separated weekday occurrences `1..5`; `-1` means the last occurrence. |
 | `WeekParity` | `REG_SZ` | `All` | Weekly filter: `All`, `Even`, `Odd`. |
 | `DayOfWeek` | `REG_SZ` | `Wednesday` | `Monday` through `Sunday`. |
@@ -69,6 +69,8 @@ RunOnOrAfter = 1
 ```
 
 When multiple monthly occurrences are configured, snapshots are occurrence-specific (`W1`, `W3`, `WL`). With catch-up enabled, a newer reached occurrence supersedes an older missed occurrence.
+
+An empty or invalid `SpecificMonths` list while `MonthMode=Specific` is a configuration error. DriverEvaluator records the error in its component log before exiting.
 
 ## DriverDeployer settings
 
@@ -100,7 +102,7 @@ The deployment executable, PSADT arguments, HP connectivity probe, HPIA ForceAll
 DriverEvaluator.ps1 -ForceRun
 ```
 
-Bypasses framework enablement, schedule eligibility and the current-occurrence success marker. Exclusions remain enforced.
+Bypasses framework enablement, schedule eligibility and the current-occurrence success marker. Exclusions remain enforced. If the current snapshot is referenced by a pending deployment handoff, ForceRun skips evaluation to preserve that frozen input.
 
 ### DriverDeployer
 

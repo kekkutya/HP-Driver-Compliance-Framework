@@ -33,6 +33,7 @@
       - Bypasses schedule eligibility.
       - Bypasses an existing current-occurrence success marker.
       - ExcludeSoftPaqs remains enforced.
+      - A pending deployment handoff prevents replacement of its current-period snapshot.
 
 .REGISTRY
     Framework:
@@ -133,9 +134,46 @@ $FrameworkName = "HP Driver Compliance Framework"
 $ScriptName = "DriverEvaluator"
 $ComponentVersion = "__COMPONENT_VERSION__"
 
+$HPIALifecycleModulePath = Join-Path -Path $PSScriptRoot -ChildPath 'HPIALifecycle.psm1'
+$HPDCFLoggingModulePath = Join-Path -Path $PSScriptRoot -ChildPath 'HPDCFLogging.psm1'
+$HPDCFSchedulingModulePath = Join-Path -Path $PSScriptRoot -ChildPath 'HPDCFScheduling.psm1'
+$HPDCFConfigurationModulePath = Join-Path -Path $PSScriptRoot -ChildPath 'HPDCFConfiguration.psm1'
+$HPDCFStateManagementModulePath = Join-Path -Path $PSScriptRoot -ChildPath 'HPDCFStateManagement.psm1'
+Import-Module -Name $HPIALifecycleModulePath -ErrorAction Stop
+Import-Module -Name $HPDCFLoggingModulePath -ErrorAction Stop
+Import-Module -Name $HPDCFSchedulingModulePath -ErrorAction Stop
+Import-Module -Name $HPDCFConfigurationModulePath -ErrorAction Stop
+Import-Module -Name $HPDCFStateManagementModulePath -ErrorAction Stop
+
 $HPIAExe = "C:\HPIA\HP Image Assistant\HPImageAssistant.exe"
 $ReportFolder = "C:\HPIA\IAReport"
 $SnapshotFolder = Join-Path $ReportFolder "Snapshots"
+$DeploymentFolder = Join-Path $ReportFolder "Deployment"
+$DeploymentRequestFile = Join-Path $DeploymentFolder "Deployment.request.json"
+
+$LogFile = Join-Path $ReportFolder "$ScriptName-$env:COMPUTERNAME.log"
+$Script:LoggerInitialized = $false
+
+function Write-PreLogConfigurationError
+{
+    param
+    (
+        [Parameter(Mandatory)]
+        [string]$Message
+    )
+
+    try
+    {
+        Initialize-HPDCFLog -Path $LogFile
+        Write-HPDCFLog -Path $LogFile -Message $Message -Level 'ERROR'
+    }
+    catch
+    {
+        Write-Host "Unable to write the configuration error to the component log: $($_.Exception.Message)" -ForegroundColor Yellow
+    }
+
+    Write-Host "ERROR: $Message" -ForegroundColor Red
+}
 
 $HPIATimeoutMinutes = 90
 # ============================================================
@@ -163,359 +201,7 @@ $SnapshotRetentionCount = $DefaultSnapshotRetentionCount
 $AcceptedHPIAExitCodes = @(0, 256, 257)
 
 
-# ============================================================
-# HPIA Lifecycle
-# ============================================================
-
-function Get-HPIABaseVersion
-{
-    [CmdletBinding()]
-    param
-    (
-        [Parameter(Mandatory)]
-        [string]$VersionString
-    )
-
-    if ($VersionString -match '^(\d+)\.(\d+)\.(\d+)')
-    {
-        return "$($Matches[1]).$($Matches[2]).$($Matches[3])"
-    }
-
-    throw "Unable to parse HP Image Assistant version: $VersionString"
-}
-
-function Invoke-HPIAInstallOrUpdate
-{
-    [CmdletBinding()]
-    param()
-
-    $DownloadPath = 'C:\HPIA'
-    $InstallPath = 'C:\HPIA\HP Image Assistant'
-    $StagingPath = 'C:\HPIA\HP Image Assistant.staging'
-    $BackupPath = 'C:\HPIA\HP Image Assistant.backup'
-
-    $EvaluatorHPIAExe = Join-Path -Path $InstallPath -ChildPath 'HPImageAssistant.exe'
-    $StagingHPIAExe = Join-Path -Path $StagingPath -ChildPath 'HPImageAssistant.exe'
-    $DownloadedSoftpaq = $null
-    $PreviousInstallationBackedUp = $false
-
-    try
-    {
-        Write-Log -Message 'Starting HP Image Assistant version check.'
-
-        foreach ($RequiredCommand in @(
-            'Get-HPImageAssistantUpdateInfo',
-            'Install-HPImageAssistant'
-        ))
-        {
-            if (-not (Get-Command -Name $RequiredCommand -ErrorAction SilentlyContinue))
-            {
-                throw "Required HP CMSL command is not available: $RequiredCommand"
-            }
-        }
-
-        $UpdateInfo = Get-HPImageAssistantUpdateInfo -ErrorAction Stop
-        $LatestVersion = $UpdateInfo.Version.ToString()
-
-        if ([string]::IsNullOrWhiteSpace($LatestVersion))
-        {
-            throw 'Get-HPImageAssistantUpdateInfo did not return a Version.'
-        }
-
-        $LatestBaseVersion = Get-HPIABaseVersion -VersionString $LatestVersion
-        Write-Log -Message "Latest HP Image Assistant version: [$LatestVersion]"
-
-        if (Test-Path -LiteralPath $StagingPath)
-        {
-            Write-Log -Message "Removing stale HP Image Assistant staging path: [$StagingPath]"
-            Remove-Item -LiteralPath $StagingPath -Recurse -Force -ErrorAction Stop
-        }
-
-        if (Test-Path -LiteralPath $BackupPath -PathType Container)
-        {
-            if (Test-Path -LiteralPath $EvaluatorHPIAExe -PathType Leaf)
-            {
-                Write-Log -Message "Removing stale HP Image Assistant backup because a valid active executable exists: [$BackupPath]"
-                Remove-Item -LiteralPath $BackupPath -Recurse -Force -ErrorAction Stop
-            }
-            elseif (-not (Test-Path -LiteralPath $InstallPath))
-            {
-                Write-Log -Message "Recovering HP Image Assistant from interrupted transaction backup: [$BackupPath]"
-                Move-Item -LiteralPath $BackupPath -Destination $InstallPath -ErrorAction Stop
-
-                if (-not (Test-Path -LiteralPath $EvaluatorHPIAExe -PathType Leaf))
-                {
-                    throw "HP Image Assistant recovery completed, but HPImageAssistant.exe was not found: $EvaluatorHPIAExe"
-                }
-
-                $RecoveredVersion =
-                    (Get-Item -LiteralPath $EvaluatorHPIAExe -ErrorAction Stop).VersionInfo.FileVersion
-
-                if ([string]::IsNullOrWhiteSpace($RecoveredVersion))
-                {
-                    throw 'Unable to read recovered HP Image Assistant version.'
-                }
-
-                Write-Log -Message "HP Image Assistant recovery succeeded. Restored version: [$RecoveredVersion]"
-            }
-            else
-            {
-                throw "HP Image Assistant transaction state is ambiguous. Active path exists without HPImageAssistant.exe while backup path also exists. Active: [$InstallPath]; backup: [$BackupPath]"
-            }
-        }
-
-        $InstallRequired = $true
-
-        if (Test-Path -LiteralPath $EvaluatorHPIAExe -PathType Leaf)
-        {
-            $HPIAFile = Get-Item -LiteralPath $EvaluatorHPIAExe -ErrorAction Stop
-            $InstalledVersion = $HPIAFile.VersionInfo.FileVersion
-
-            if ([string]::IsNullOrWhiteSpace($InstalledVersion))
-            {
-                throw 'Unable to read installed HP Image Assistant version.'
-            }
-
-            $InstalledBaseVersion = Get-HPIABaseVersion -VersionString $InstalledVersion
-            Write-Log -Message "Installed HP Image Assistant version: [$InstalledVersion]"
-
-            if ($InstalledBaseVersion -eq $LatestBaseVersion)
-            {
-                Write-Log -Message 'HP Image Assistant is already up to date.'
-                $InstallRequired = $false
-            }
-            else
-            {
-                Write-Log -Message "HP Image Assistant update required. Installed release: [$InstalledBaseVersion]; latest release: [$LatestBaseVersion]"
-            }
-        }
-        else
-        {
-            Write-Log -Message 'HP Image Assistant is not installed.' -Level 'WARNING'
-        }
-
-        if (-not $InstallRequired)
-        {
-            return
-        }
-
-        if (-not (Test-Path -LiteralPath $DownloadPath -PathType Container))
-        {
-            New-Item -Path $DownloadPath -ItemType Directory -Force -ErrorAction Stop | Out-Null
-            Write-Log -Message "Created HP Image Assistant download folder: [$DownloadPath]"
-        }
-
-        $StaleSoftpaqs =
-            Get-ChildItem -LiteralPath $DownloadPath -Filter 'hp-hpia-*.exe' -File -ErrorAction SilentlyContinue
-
-        foreach ($StaleSoftpaq in $StaleSoftpaqs)
-        {
-            Write-Log -Message "Removing stale HP Image Assistant SoftPaq: [$($StaleSoftpaq.FullName)]"
-            Remove-Item -LiteralPath $StaleSoftpaq.FullName -Force -ErrorAction Stop
-        }
-
-        Write-Log -Message "Downloading HP Image Assistant [$LatestVersion] to: [$DownloadPath]"
-
-        $DownloadParams = @{
-            DestinationPath = $DownloadPath
-            ErrorAction = 'Stop'
-        }
-
-        $DownloadOutput = Install-HPImageAssistant @DownloadParams 2>&1
-
-        foreach ($OutputLine in $DownloadOutput)
-        {
-            if ($null -ne $OutputLine -and -not [string]::IsNullOrWhiteSpace($OutputLine.ToString()))
-            {
-                Write-Log -Message "Install-HPImageAssistant: $($OutputLine.ToString())"
-            }
-        }
-
-        $ExpectedSoftpaq =
-            Join-Path -Path $DownloadPath -ChildPath "hp-hpia-$LatestVersion.exe"
-
-        if (Test-Path -LiteralPath $ExpectedSoftpaq -PathType Leaf)
-        {
-            $DownloadedSoftpaq =
-                Get-Item -LiteralPath $ExpectedSoftpaq -ErrorAction Stop
-        }
-        else
-        {
-            $DownloadedSoftpaq =
-                Get-ChildItem -LiteralPath $DownloadPath -Filter 'hp-hpia-*.exe' -File -ErrorAction SilentlyContinue |
-                Sort-Object -Property LastWriteTime -Descending |
-                Select-Object -First 1
-        }
-
-        if ($null -eq $DownloadedSoftpaq)
-        {
-            throw "Downloaded HP Image Assistant SoftPaq was not found in: $DownloadPath"
-        }
-
-        Write-Log -Message "Downloaded HP Image Assistant SoftPaq: [$($DownloadedSoftpaq.FullName)]"
-
-        New-Item -Path $StagingPath -ItemType Directory -Force -ErrorAction Stop | Out-Null
-        Write-Log -Message "Created HP Image Assistant staging folder: [$StagingPath]"
-
-        $ExtractArgumentString = '/s /e /f "{0}"' -f $StagingPath
-
-        Write-Log -Message "Extracting HP Image Assistant to staging path: [$StagingPath]"
-
-        $ExtractProcess =
-            Start-Process `
-                -FilePath $DownloadedSoftpaq.FullName `
-                -ArgumentList $ExtractArgumentString `
-                -Wait `
-                -PassThru `
-                -WindowStyle Hidden `
-                -ErrorAction Stop
-
-        Write-Log -Message "HP Image Assistant extractor exit code: [$($ExtractProcess.ExitCode)]"
-
-        # The HPIA SoftPaq self-extracting wrapper may return a non-zero exit code
-        # even when the requested payload was extracted successfully. Do not use the
-        # wrapper exit code as the extraction success criterion. Validate the staged
-        # HPImageAssistant.exe and its release version instead.
-
-        if (-not (Test-Path -LiteralPath $StagingHPIAExe -PathType Leaf))
-        {
-            throw "HPImageAssistant.exe was not found after staging extraction: $StagingHPIAExe"
-        }
-
-        $StagingHPIAFile =
-            Get-Item -LiteralPath $StagingHPIAExe -ErrorAction Stop
-
-        $StagingVersion = $StagingHPIAFile.VersionInfo.FileVersion
-
-        if ([string]::IsNullOrWhiteSpace($StagingVersion))
-        {
-            throw 'Unable to read staged HP Image Assistant version.'
-        }
-
-        $StagingBaseVersion =
-            Get-HPIABaseVersion -VersionString $StagingVersion
-
-        Write-Log -Message "Staged HP Image Assistant version: [$StagingVersion]"
-
-        if ($StagingBaseVersion -ne $LatestBaseVersion)
-        {
-            throw "Staged version [$StagingVersion] does not match expected release [$LatestVersion]."
-        }
-
-        Write-Log -Message 'Staged HP Image Assistant validation succeeded.'
-
-        if (Test-Path -LiteralPath $InstallPath -PathType Container)
-        {
-            Write-Log -Message "Moving current HP Image Assistant installation to backup path: [$BackupPath]"
-            Move-Item -LiteralPath $InstallPath -Destination $BackupPath -ErrorAction Stop
-            $PreviousInstallationBackedUp = $true
-        }
-
-        Write-Log -Message "Promoting staged HP Image Assistant installation to active path: [$InstallPath]"
-        Move-Item -LiteralPath $StagingPath -Destination $InstallPath -ErrorAction Stop
-
-        if (-not (Test-Path -LiteralPath $EvaluatorHPIAExe -PathType Leaf))
-        {
-            throw "HPImageAssistant.exe was not found after promotion: $EvaluatorHPIAExe"
-        }
-
-        $HPIAFile =
-            Get-Item -LiteralPath $EvaluatorHPIAExe -ErrorAction Stop
-
-        $InstalledVersion = $HPIAFile.VersionInfo.FileVersion
-
-        if ([string]::IsNullOrWhiteSpace($InstalledVersion))
-        {
-            throw 'Unable to read installed HP Image Assistant version after promotion.'
-        }
-
-        $InstalledBaseVersion =
-            Get-HPIABaseVersion -VersionString $InstalledVersion
-
-        Write-Log -Message "Installed HP Image Assistant version after promotion: [$InstalledVersion]"
-
-        if ($InstalledBaseVersion -ne $LatestBaseVersion)
-        {
-            throw "Installed version [$InstalledVersion] does not match expected release [$LatestVersion] after promotion."
-        }
-
-        Write-Log -Message 'Promoted HP Image Assistant validation succeeded.'
-
-        if (Test-Path -LiteralPath $BackupPath)
-        {
-            Write-Log -Message "Removing HP Image Assistant backup after successful promotion: [$BackupPath]"
-            Remove-Item -LiteralPath $BackupPath -Recurse -Force -ErrorAction Stop
-            $PreviousInstallationBackedUp = $false
-        }
-
-        if (Test-Path -LiteralPath $DownloadedSoftpaq.FullName -PathType Leaf)
-        {
-            Write-Log -Message "Removing downloaded HP Image Assistant SoftPaq: [$($DownloadedSoftpaq.FullName)]"
-            Remove-Item -LiteralPath $DownloadedSoftpaq.FullName -Force -ErrorAction Stop
-        }
-
-        Write-Log -Message 'HP Image Assistant successfully installed/updated transactionally.'
-    }
-    catch
-    {
-        $OriginalError = $_
-
-        Write-Log `
-            -Message "HP Image Assistant installation/update failed: $($OriginalError.Exception.Message)" `
-            -Level 'ERROR'
-
-        if ($PreviousInstallationBackedUp -and (Test-Path -LiteralPath $BackupPath -PathType Container))
-        {
-            try
-            {
-                Write-Log -Message 'Attempting HP Image Assistant rollback.'
-
-                if (Test-Path -LiteralPath $InstallPath)
-                {
-                    Write-Log -Message "Removing failed promoted HP Image Assistant installation: [$InstallPath]"
-                    Remove-Item -LiteralPath $InstallPath -Recurse -Force -ErrorAction Stop
-                }
-
-                Move-Item -LiteralPath $BackupPath -Destination $InstallPath -ErrorAction Stop
-
-                if (-not (Test-Path -LiteralPath $EvaluatorHPIAExe -PathType Leaf))
-                {
-                    throw "Rollback completed, but HPImageAssistant.exe was not found: $EvaluatorHPIAExe"
-                }
-
-                $RollbackVersion =
-                    (Get-Item -LiteralPath $EvaluatorHPIAExe -ErrorAction Stop).VersionInfo.FileVersion
-
-                Write-Log -Message "HP Image Assistant rollback succeeded. Restored version: [$RollbackVersion]"
-            }
-            catch
-            {
-                Write-Log `
-                    -Message "HP Image Assistant rollback failed: $($_.Exception.Message)" `
-                    -Level 'ERROR'
-            }
-        }
-
-        if (Test-Path -LiteralPath $StagingPath)
-        {
-            try
-            {
-                Remove-Item -LiteralPath $StagingPath -Recurse -Force -ErrorAction Stop
-                Write-Log -Message "Removed HP Image Assistant staging path after failure: [$StagingPath]"
-            }
-            catch
-            {
-                Write-Log `
-                    -Message "Unable to remove HP Image Assistant staging path after failure: $($_.Exception.Message)" `
-                    -Level 'WARNING'
-            }
-        }
-
-        throw $OriginalError
-    }
-
-    Write-Log -Message "HP Image Assistant executable path: [$EvaluatorHPIAExe]"
-}
+# HPIA lifecycle is provided by HPIALifecycle.psm1.
 
 $FrameworkRegistryPath =
     "HKLM:\SOFTWARE\HPDriverComplianceFramework"
@@ -524,7 +210,7 @@ $ComponentRegistryPath =
     "$FrameworkRegistryPath\DriverEvaluator"
 
 $MutexName =
-    "Global\HPDriverComplianceFramework-DriverEvaluator"
+    "Global\HPDriverComplianceFramework-HPIA"
 
 
 # ============================================================
@@ -586,11 +272,7 @@ if (Test-Path -Path $FrameworkRegistryPath -PathType Container)
     }
     catch
     {
-        Write-Host ""
-        Write-Host "ERROR: Unable to read framework registry configuration." `
-            -ForegroundColor Red
-
-        Write-Host $_.Exception.Message
+        Write-PreLogConfigurationError -Message "Unable to read framework registry configuration: $($_.Exception.Message)"
 
         exit 1
     }
@@ -607,11 +289,7 @@ if (Test-Path -Path $ComponentRegistryPath -PathType Container)
     }
     catch
     {
-        Write-Host ""
-        Write-Host "ERROR: Unable to read DriverEvaluator registry configuration." `
-            -ForegroundColor Red
-
-        Write-Host $_.Exception.Message
+        Write-PreLogConfigurationError -Message "Unable to read DriverEvaluator registry configuration: $($_.Exception.Message)"
 
         exit 1
     }
@@ -628,7 +306,7 @@ if (Test-Path -Path $ComponentRegistryPath -PathType Container)
 #   Normal execution stops with exit 0.
 #
 # Enabled = 1:
-#   Normal execution is allowed and continues with Mode / schedule checks.
+#   Normal execution is allowed and continues with schedule eligibility checks.
 #
 # Missing Enabled or Enabled = 0 + ForceRun:
 #   Disabled state is overridden for troubleshooting.
@@ -662,14 +340,7 @@ if (
     }
     catch
     {
-        Write-Host ""
-        Write-Host "ERROR: Invalid framework Enabled registry value. Expected REG_DWORD 0 or 1." `
-            -ForegroundColor Red
-
-        if (-not [string]::IsNullOrWhiteSpace($_.Exception.Message))
-        {
-            Write-Host $_.Exception.Message
-        }
+        Write-PreLogConfigurationError -Message "Invalid framework Enabled registry value. Expected REG_DWORD 0 or 1. $($_.Exception.Message)"
 
         exit 1
     }
@@ -695,39 +366,21 @@ if (
 # ============================================================
 
 $ConfiguredExcludeSoftPaqs = @($DefaultExcludeSoftPaqs)
+$RawConfiguredExcludeSoftPaqs = $null
 
-if (
-    $null -ne $FrameworkRegistry -and
-    $null -ne $FrameworkRegistry.ExcludeSoftPaqs -and
-    -not [string]::IsNullOrWhiteSpace([string]$FrameworkRegistry.ExcludeSoftPaqs)
-)
+if ($null -ne $FrameworkRegistry)
 {
-    try
-    {
-        $ConfiguredExcludeSoftPaqs = @(
-            ([string]$FrameworkRegistry.ExcludeSoftPaqs) -split ',' |
-                ForEach-Object { $_.Trim() } |
-                Where-Object { -not [string]::IsNullOrWhiteSpace($_) } |
-                ForEach-Object {
-                    $NormalizedSoftPaq = $_ -replace '^(?i)sp', ''
+    $RawConfiguredExcludeSoftPaqs = $FrameworkRegistry.ExcludeSoftPaqs
+}
 
-                    if ($NormalizedSoftPaq -notmatch '^\d+$')
-                    {
-                        throw "Invalid ExcludeSoftPaqs entry [$_]. Use comma-separated SoftPaq numbers, e.g. 123456,234567."
-                    }
-
-                    $NormalizedSoftPaq
-                } |
-                Select-Object -Unique
-        )
-    }
-    catch
-    {
-        Write-Host ""
-        Write-Host "ERROR: Invalid framework ExcludeSoftPaqs registry value." -ForegroundColor Red
-        Write-Host $_.Exception.Message
-        exit 1
-    }
+try
+{
+    $ConfiguredExcludeSoftPaqs = @(ConvertTo-HPDCFExcludedSoftPaqs -Value $RawConfiguredExcludeSoftPaqs -DefaultValue $DefaultExcludeSoftPaqs)
+}
+catch
+{
+    Write-PreLogConfigurationError -Message "Invalid framework ExcludeSoftPaqs registry value: $($_.Exception.Message)"
+    exit 1
 }
 
 
@@ -925,352 +578,10 @@ if ($null -ne $ComponentRegistry)
     }
     catch
     {
-        Write-Host ""
-        Write-Host "ERROR: Invalid DriverEvaluator registry schedule configuration." `
-            -ForegroundColor Red
-
-        Write-Host $_.Exception.Message
+        Write-PreLogConfigurationError -Message "Invalid DriverEvaluator registry schedule configuration: $($_.Exception.Message)"
 
         exit 1
     }
-}
-
-
-# ============================================================
-# Schedule Calculation
-# ============================================================
-
-function Get-DeltaScheduleState
-{
-    param
-    (
-        [Parameter(Mandatory)]
-        [hashtable]$Config,
-
-        [datetime]$Date = (Get-Date)
-    )
-
-
-    $Today =
-        $Date.Date
-
-
-    $ValidDays =
-        [System.Enum]::GetNames(
-            [System.DayOfWeek]
-        )
-
-
-    if ($Config.DayOfWeek -notin $ValidDays)
-    {
-        throw "Invalid DayOfWeek [$($Config.DayOfWeek)]."
-    }
-
-
-    $TargetDayOfWeek =
-        [System.DayOfWeek]::$($Config.DayOfWeek)
-
-
-    # --------------------------------------------------------
-    # Monthly
-    # --------------------------------------------------------
-
-    if ($Config.ScheduleMode -eq "Monthly")
-    {
-        switch ($Config.MonthMode)
-        {
-            "All"
-            {
-                $MonthAllowed =
-                    $true
-            }
-
-            "Even"
-            {
-                $MonthAllowed =
-                    (($Today.Month % 2) -eq 0)
-            }
-
-            "Odd"
-            {
-                $MonthAllowed =
-                    (($Today.Month % 2) -ne 0)
-            }
-
-            "Specific"
-            {
-                $MonthAllowed =
-                    ($Today.Month -in $Config.SpecificMonths)
-            }
-
-            default
-            {
-                throw "Invalid MonthMode [$($Config.MonthMode)]."
-            }
-        }
-
-
-        $BasePeriodId =
-            $Today.ToString("yyyy-MM")
-
-
-        if (-not $MonthAllowed)
-        {
-            return [PSCustomObject]@{
-                Eligible     = $false
-                PeriodId     = $BasePeriodId
-                TargetDate   = $null
-                Reason       = "Current month is excluded by schedule configuration."
-                ScheduleMode = "Monthly"
-            }
-        }
-
-
-        $FirstDayOfMonth = Get-Date `
-            -Year $Today.Year `
-            -Month $Today.Month `
-            -Day 1
-
-
-        $WeeksOfMonth = @($Config.WeeksOfMonth)
-        if ($WeeksOfMonth.Count -eq 0)
-        {
-            throw "WeeksOfMonth must contain at least one value."
-        }
-
-
-        $Occurrences = @(
-            foreach ($WeekOfMonth in $WeeksOfMonth)
-            {
-                if ($WeekOfMonth -notin @(-1,1,2,3,4,5))
-                {
-                    throw "WeeksOfMonth contains invalid value [$WeekOfMonth]. Valid values are 1-5 and -1 for Last."
-                }
-
-                if ($WeekOfMonth -eq -1)
-                {
-                    $LastDayOfMonth = $FirstDayOfMonth.AddMonths(1).AddDays(-1)
-                    $DaysBack = (
-                        [int]$LastDayOfMonth.DayOfWeek -
-                        [int]$TargetDayOfWeek +
-                        7
-                    ) % 7
-                    $OccurrenceDate = $LastDayOfMonth.AddDays(-$DaysBack).Date
-                    $OccurrenceId = "WL"
-                }
-                else
-                {
-                    $DaysUntilTarget = (
-                        [int]$TargetDayOfWeek -
-                        [int]$FirstDayOfMonth.DayOfWeek +
-                        7
-                    ) % 7
-                    $OccurrenceDate = $FirstDayOfMonth.AddDays(
-                        $DaysUntilTarget + (($WeekOfMonth - 1) * 7)
-                    ).Date
-                    if ($OccurrenceDate.Month -ne $Today.Month)
-                    {
-                        continue
-                    }
-                    $OccurrenceId = "W$WeekOfMonth"
-                }
-
-                [PSCustomObject]@{
-                    Week       = $WeekOfMonth
-                    Id         = $OccurrenceId
-                    TargetDate = $OccurrenceDate
-                }
-            }
-        ) | Sort-Object TargetDate
-
-
-        if ($Occurrences.Count -eq 0)
-        {
-            return [PSCustomObject]@{
-                Eligible     = $false
-                PeriodId     = $BasePeriodId
-                TargetDate   = $null
-                Reason       = "Configured weekday occurrence does not exist in this month."
-                ScheduleMode = "Monthly"
-            }
-        }
-
-
-        if ($Config.RunOnOrAfter)
-        {
-            # Catch-up semantics: use the latest configured occurrence already reached.
-            # Once a later occurrence is reached, an older missed occurrence is obsolete.
-            $SelectedOccurrence = @(
-                $Occurrences | Where-Object { $_.TargetDate -le $Today }
-            ) | Select-Object -Last 1
-
-            $Eligible = ($null -ne $SelectedOccurrence)
-        }
-        else
-        {
-            # Exact-day semantics: a missed occurrence is not caught up later.
-            $SelectedOccurrence = @(
-                $Occurrences | Where-Object { $_.TargetDate -eq $Today }
-            ) | Select-Object -First 1
-
-            $Eligible = ($null -ne $SelectedOccurrence)
-        }
-
-
-        if ($null -ne $SelectedOccurrence)
-        {
-            $PeriodId = "$BasePeriodId-$($SelectedOccurrence.Id)"
-            $TargetDate = $SelectedOccurrence.TargetDate
-        }
-        else
-        {
-            $PeriodId = $BasePeriodId
-            $TargetDate = ($Occurrences | Select-Object -First 1).TargetDate
-        }
-
-
-        return [PSCustomObject]@{
-            Eligible     = $Eligible
-            PeriodId     = $PeriodId
-            TargetDate   = $TargetDate
-            Reason       = $(if ($Eligible) {
-                "Monthly schedule is eligible for occurrence [$($SelectedOccurrence.Id)]."
-            } else {
-                "No configured monthly occurrence is eligible today."
-            })
-            ScheduleMode = "Monthly"
-        }
-    }
-
-
-    # --------------------------------------------------------
-    # Weekly
-    # --------------------------------------------------------
-
-    if ($Config.ScheduleMode -eq "Weekly")
-    {
-        $Calendar =
-            [System.Globalization.CultureInfo]::InvariantCulture.Calendar
-
-
-        $WeekNumber =
-            $Calendar.GetWeekOfYear(
-                $Today,
-                [System.Globalization.CalendarWeekRule]::FirstFourDayWeek,
-                [System.DayOfWeek]::Monday
-            )
-
-
-        switch ($Config.WeekParity)
-        {
-            "All"
-            {
-                $WeekAllowed =
-                    $true
-            }
-
-            "Even"
-            {
-                $WeekAllowed =
-                    (($WeekNumber % 2) -eq 0)
-            }
-
-            "Odd"
-            {
-                $WeekAllowed =
-                    (($WeekNumber % 2) -ne 0)
-            }
-
-            default
-            {
-                throw "Invalid WeekParity [$($Config.WeekParity)]."
-            }
-        }
-
-
-        $DaysSinceMonday = (
-            [int]$Today.DayOfWeek -
-            [int][System.DayOfWeek]::Monday +
-            7
-        ) % 7
-
-
-        $WeekStart =
-            $Today.AddDays(
-                -$DaysSinceMonday
-            )
-
-
-        $TargetOffset = (
-            [int]$TargetDayOfWeek -
-            [int][System.DayOfWeek]::Monday +
-            7
-        ) % 7
-
-
-        $TargetDate =
-            $WeekStart.AddDays(
-                $TargetOffset
-            ).Date
-
-
-        $PeriodId =
-            "{0}-W{1:D2}" -f
-                $Today.Year,
-                $WeekNumber
-
-
-        if (-not $WeekAllowed)
-        {
-            return [PSCustomObject]@{
-                Eligible     = $false
-                PeriodId     = $PeriodId
-                TargetDate   = $TargetDate
-                Reason       = "Current week is excluded by WeekParity configuration."
-                ScheduleMode = "Weekly"
-            }
-        }
-
-
-        if ($Config.RunOnOrAfter)
-        {
-            $Eligible =
-                ($Today -ge $TargetDate)
-        }
-        else
-        {
-            $Eligible =
-                ($Today -eq $TargetDate)
-        }
-
-
-        return [PSCustomObject]@{
-            Eligible =
-                $Eligible
-
-            PeriodId =
-                $PeriodId
-
-            TargetDate =
-                $TargetDate
-
-            Reason =
-                $(if ($Eligible)
-                {
-                    "Weekly schedule is eligible."
-                }
-                else
-                {
-                    "Scheduled weekday has not been reached."
-                })
-
-            ScheduleMode =
-                "Weekly"
-        }
-    }
-
-
-    throw "Invalid ScheduleMode [$($Config.ScheduleMode)]."
 }
 
 
@@ -1287,11 +598,7 @@ try
 }
 catch
 {
-    Write-Host ""
-    Write-Host "ERROR: Invalid schedule configuration." `
-        -ForegroundColor Red
-
-    Write-Host $_.Exception.Message
+    Write-PreLogConfigurationError -Message "Invalid schedule configuration: $($_.Exception.Message)"
 
     exit 1
 }
@@ -1362,8 +669,8 @@ $MutexAcquired =
     $false
 
 
-$LogFile =
-    $null
+$MutexAbandoned =
+    $false
 
 
 $HPIAVersion =
@@ -1419,8 +726,19 @@ try
     # Mutex
     # ========================================================
 
-    $MutexAcquired =
-        $Mutex.WaitOne(0)
+    try
+    {
+        $MutexAcquired =
+            $Mutex.WaitOne(0)
+    }
+    catch [System.Threading.AbandonedMutexException]
+    {
+        $MutexAcquired =
+            $true
+
+        $MutexAbandoned =
+            $true
+    }
 
 
     if (-not $MutexAcquired)
@@ -1476,31 +794,18 @@ try
             [string]$Level = "INFO"
         )
 
-
-        $DateTime =
-            Get-Date -Format "yyyy-MM-dd HH:mm:ss.fff"
-
-
-        Add-Content `
-            -Path $LogFile `
-            -Value "[$DateTime] [$Level] $Message" `
-            -Encoding UTF8
+        Write-HPDCFLog -Path $LogFile -Message $Message -Level $Level
     }
 
+    Initialize-HPDCFLog -Path $LogFile
+    $Script:LoggerInitialized = $true
 
-    if (Test-Path -Path $LogFile -PathType Leaf)
+    if ($MutexAbandoned)
     {
-        Add-Content `
-            -Path $LogFile `
-            -Value "" `
-            -Encoding UTF8
-
-        Add-Content `
-            -Path $LogFile `
-            -Value "" `
-            -Encoding UTF8
+        Write-Log `
+            -Message "The shared HPIA execution mutex was abandoned by a previous process; continuing with recovery ownership." `
+            -Level "WARNING"
     }
-
 
     # ========================================================
     # HPIA Exit Code Description
@@ -1600,6 +905,54 @@ try
     }
 
 
+    function Get-ForceRunSnapshotOverwriteDecision
+    {
+        $HandoffRequestPresent = Test-Path -Path $DeploymentRequestFile -PathType Leaf
+        $HandoffRequestValid = $false
+        $PendingSnapshotExecutionId = ""
+
+        if ($HandoffRequestPresent)
+        {
+            try
+            {
+                $HandoffRequest = Get-Content -LiteralPath $DeploymentRequestFile -Raw -ErrorAction Stop | ConvertFrom-Json -ErrorAction Stop
+                $PendingSnapshotExecutionId = [string]$HandoffRequest.SnapshotExecutionId
+                $HandoffRequestValid = -not [string]::IsNullOrWhiteSpace($PendingSnapshotExecutionId)
+            }
+            catch
+            {
+                Write-Log -Message "Unable to validate the pending deployment handoff before ForceRun: $($_.Exception.Message)" -Level "WARNING"
+            }
+        }
+
+        $CurrentManifestPresent = Test-Path -Path $ManifestFile -PathType Leaf
+        $CurrentManifestExecutionId = ""
+
+        if ($CurrentManifestPresent)
+        {
+            try
+            {
+                $CurrentManifest = Get-Content -LiteralPath $ManifestFile -Raw -ErrorAction Stop | ConvertFrom-Json -ErrorAction Stop
+                $CurrentManifestExecutionId = [string]$CurrentManifest.ExecutionId
+            }
+            catch
+            {
+                Write-Log -Message "Unable to validate the current evaluation manifest before ForceRun: $($_.Exception.Message)" -Level "WARNING"
+            }
+        }
+
+        $DecisionParameters = @{
+            ForceRun = [bool]$ForceRun
+            HandoffRequestPresent = [bool]$HandoffRequestPresent
+            HandoffRequestValid = [bool]$HandoffRequestValid
+            PendingSnapshotExecutionId = $PendingSnapshotExecutionId
+            CurrentManifestPresent = [bool]$CurrentManifestPresent
+            CurrentManifestExecutionId = $CurrentManifestExecutionId
+        }
+
+        return Get-HPDCFForceRunSnapshotDecision @DecisionParameters
+    }
+
     # ========================================================
     # Snapshot Retention
     # ========================================================
@@ -1612,106 +965,66 @@ try
         }
 
 
-        $Manifests = @(
-            Get-ChildItem `
-                -Path $SnapshotFolder `
-                -Filter "$ArtifactPrefix-*.manifest.json" `
-                -File `
-                -ErrorAction SilentlyContinue |
-                Sort-Object LastWriteTime -Descending
-        )
+        $ProtectedExecutionIds = @()
 
-
-        if ($Manifests.Count -le $SnapshotRetentionCount)
+        if (Test-Path -LiteralPath $DeploymentRequestFile -PathType Leaf)
         {
-            Write-Log `
-                -Message "Snapshot retention: [$($Manifests.Count)] snapshot(s) present. Nothing to remove."
+            try
+            {
+                $PendingDeploymentRequest = Get-Content -LiteralPath $DeploymentRequestFile -Raw -ErrorAction Stop | ConvertFrom-Json -ErrorAction Stop
+                $PendingExecutionId = [string]$PendingDeploymentRequest.SnapshotExecutionId
+                if ([string]::IsNullOrWhiteSpace($PendingExecutionId))
+                {
+                    throw "The pending deployment request does not contain a snapshot execution ID."
+                }
 
+                $ProtectedExecutionIds = @($PendingExecutionId)
+                Write-Log -Message "Snapshot retention will protect pending deployment execution ID: [$PendingExecutionId]"
+            }
+            catch
+            {
+                Write-Log -Message "Snapshot retention was skipped because the pending deployment handoff could not be validated: $($_.Exception.Message)" -Level "WARNING"
+                return
+            }
+        }
+
+        $RetentionParameters = @{
+            SnapshotFolder = $SnapshotFolder
+            ArtifactPrefix = $ArtifactPrefix
+            RetentionCount = $SnapshotRetentionCount
+            ProtectedExecutionIds = $ProtectedExecutionIds
+        }
+        $RetentionPlan = Get-HPDCFSnapshotRetentionPlan @RetentionParameters
+
+        if ($RetentionPlan.UnresolvedProtectedExecutionIds.Count -gt 0)
+        {
+            Write-Log -Message "Snapshot retention was skipped because the pending handoff snapshot could not be matched to a valid retained manifest: [$($RetentionPlan.UnresolvedProtectedExecutionIds -join ',')]." -Level "WARNING"
+            return
+        }
+
+        if ($RetentionPlan.ExpiredGroups.Count -eq 0)
+        {
+            Write-Log -Message "Snapshot retention: [$($RetentionPlan.TotalGroups)] artifact group(s) present; no unprotected group exceeds the retention limit."
             return
         }
 
 
-        $ExpiredManifests = @(
-            $Manifests |
-                Select-Object -Skip $SnapshotRetentionCount
-        )
-
-
-        foreach ($ExpiredManifest in $ExpiredManifests)
+        foreach ($ExpiredGroup in $RetentionPlan.ExpiredGroups)
         {
-            $Pattern =
-                '^' +
-                [regex]::Escape($ArtifactPrefix) +
-                '-(.+)\.manifest\.json$'
+            Write-Log `
+                -Message "Removing expired snapshot artifact group: [$($ExpiredGroup.PeriodId)]"
 
 
-            if ($ExpiredManifest.Name -notmatch $Pattern)
+            foreach ($ExpiredArtifact in $ExpiredGroup.Files)
             {
-                continue
-            }
+                Write-Log `
+                    -Message "Removing expired snapshot artifact: [$($ExpiredArtifact.FullName)]"
 
 
-            $ExpiredPeriod =
-                $Matches[1]
-
-
-            $ExpiredSPList = Join-Path `
-                $SnapshotFolder `
-                "$ArtifactPrefix-$ExpiredPeriod.splist.txt"
-
-
-            $ExpiredSuccessMarker = Join-Path `
-                $SnapshotFolder `
-                "$ArtifactPrefix-$ExpiredPeriod.success"
-
-
-            $ExpiredFailedMarker = Join-Path `
-                $SnapshotFolder `
-                "$ArtifactPrefix-$ExpiredPeriod.failed"
-
-
-            $ExpiredDeployedMarker = Join-Path `
-                $SnapshotFolder `
-                "$ArtifactPrefix-$ExpiredPeriod.deployed"
-
-
-            $ExpiredArtifacts = @(
-                [PSCustomObject]@{
-                    Path = $ExpiredManifest.FullName
-                    Description = "manifest"
-                }
-                [PSCustomObject]@{
-                    Path = $ExpiredSPList
-                    Description = "SPList"
-                }
-                [PSCustomObject]@{
-                    Path = $ExpiredSuccessMarker
-                    Description = "success marker"
-                }
-                [PSCustomObject]@{
-                    Path = $ExpiredFailedMarker
-                    Description = "failed marker"
-                }
-                [PSCustomObject]@{
-                    Path = $ExpiredDeployedMarker
-                    Description = "deployed marker"
-                }
-            )
-
-
-            foreach ($ExpiredArtifact in $ExpiredArtifacts)
-            {
-                if (Test-Path -Path $ExpiredArtifact.Path -PathType Leaf)
-                {
-                    Write-Log `
-                        -Message "Removing expired snapshot $($ExpiredArtifact.Description): [$($ExpiredArtifact.Path)]"
-
-
-                    Remove-Item `
-                        -Path $ExpiredArtifact.Path `
-                        -Force `
-                        -ErrorAction Stop
-                }
+                Remove-Item `
+                    -LiteralPath $ExpiredArtifact.FullName `
+                    -Force `
+                    -ErrorAction Stop
             }
         }
     }
@@ -1836,6 +1149,18 @@ try
         Write-Log `
             -Message "Failed marker created/updated: [$FailedMarker]" `
             -Level "WARNING"
+
+
+        try
+        {
+            Invoke-DeltaSnapshotRetention
+        }
+        catch
+        {
+            Write-Log `
+                -Message "Snapshot retention after failed evaluation could not complete: $($_.Exception.Message)" `
+                -Level "WARNING"
+        }
     }
 
 
@@ -1962,11 +1287,28 @@ Write-Log `
     }
 
 
+    if ($ForceRun)
+    {
+        $ForceRunSnapshotDecision = Get-ForceRunSnapshotOverwriteDecision
+        if ($ForceRunSnapshotDecision.PreventOverwrite)
+        {
+            $ExecutionOutcome = "Skipped"
+            Write-Log -Message "ForceRun was skipped because the current evaluation snapshot is referenced by a pending deployment handoff. Decision: [$($ForceRunSnapshotDecision.Reason)]." -Level "WARNING"
+            return
+        }
+    }
+
+
     # ========================================================
     # Ensure HPIA Is Current
     # ========================================================
 
-    Invoke-HPIAInstallOrUpdate
+    Invoke-HPDCFHPIAInstallOrUpdate -LogAction {
+        param($Message, $Level)
+        $LogParameters = @{ Message = $Message }
+        if ($null -ne $Level) { $LogParameters.Level = $Level }
+        Write-Log @LogParameters
+    }
 
 
     # ========================================================
@@ -2011,22 +1353,7 @@ Write-Log `
     # Capture HPIA JSON State
     # ========================================================
 
-    $ReportsBefore =
-        @{}
-
-
-    Get-ChildItem `
-        -Path $ReportFolder `
-        -Filter "*.json" `
-        -File `
-        -ErrorAction SilentlyContinue |
-        ForEach-Object {
-
-            $ReportsBefore[$_.FullName] = @{
-                LastWriteTimeUtc = $_.LastWriteTimeUtc
-                Length           = $_.Length
-            }
-        }
+    $ReportsBefore = Get-HPDCFHPIAJsonReportState -ReportFolder $ReportFolder
 
 
     Write-Log `
@@ -2102,17 +1429,12 @@ Write-Log `
             -Level "ERROR"
 
 
-        try
-        {
-            $Process.Kill()
-            $Process.WaitForExit()
-        }
-        catch
-        {
-            Write-Log `
-                -Message "Unable to terminate timed-out HPIA process: $($_.Exception.Message)" `
-                -Level "ERROR"
-        }
+        Stop-HPDCFProcessTree `
+            -Process $Process `
+            -LogAction {
+                param($Message, $Level)
+                Write-Log -Message $Message -Level $Level
+            }
 
 
         Set-DeltaFailure `
@@ -2150,101 +1472,18 @@ Write-Log `
     # Locate New / Modified HPIA JSON Report
     # ========================================================
 
-    $ChangedReports =
-        @()
-
-
-    $ReportsAfter = @(
-        Get-ChildItem `
-            -Path $ReportFolder `
-            -Filter "*.json" `
-            -File `
-            -ErrorAction SilentlyContinue
-    )
-
-
-    foreach ($Report in $ReportsAfter)
-    {
-        $IsChanged =
-            $false
-
-
-        if (-not $ReportsBefore.ContainsKey($Report.FullName))
-        {
-            $IsChanged =
-                $true
-        }
-        else
-        {
-            $Previous =
-                $ReportsBefore[$Report.FullName]
-
-
-            if (
-                $Report.LastWriteTimeUtc -ne $Previous.LastWriteTimeUtc -or
-                $Report.Length -ne $Previous.Length
-            )
-            {
-                $IsChanged =
-                    $true
-            }
+    $SelectedReport = Find-HPDCFLatestHPIAReport `
+        -ReportFolder $ReportFolder `
+        -ReportsBefore $ReportsBefore `
+        -LogAction {
+            param($Message, $Level)
+            $LogParameters = @{ Message = $Message }
+            if ($null -ne $Level) { $LogParameters.Level = $Level }
+            Write-Log @LogParameters
         }
 
 
-        if ($IsChanged)
-        {
-            try
-            {
-                $Content = Get-Content `
-                    -Path $Report.FullName `
-                    -Raw `
-                    -ErrorAction Stop |
-                    ConvertFrom-Json `
-                        -ErrorAction Stop
-
-
-                if ($null -eq $Content.HPIA)
-                {
-                    continue
-                }
-
-
-                $LastAnalyzedDateString =
-                    [string]$Content.HPIA.LastAnalyzedDate
-
-
-                if ([string]::IsNullOrWhiteSpace($LastAnalyzedDateString))
-                {
-                    continue
-                }
-
-
-                $LastAnalyzedDate =
-                    [DateTimeOffset]::Parse(
-                        $LastAnalyzedDateString,
-                        [System.Globalization.CultureInfo]::InvariantCulture,
-                        [System.Globalization.DateTimeStyles]::RoundtripKind
-                    )
-
-
-                $ChangedReports +=
-                    [PSCustomObject]@{
-                        File       = $Report
-                        Content    = $Content
-                        AnalyzedAt = $LastAnalyzedDate
-                    }
-            }
-            catch
-            {
-                Write-Log `
-                    -Message "Unable to parse changed JSON report [$($Report.FullName)]: $($_.Exception.Message)" `
-                    -Level "WARNING"
-            }
-        }
-    }
-
-
-    if ($ChangedReports.Count -eq 0)
+    if ($null -eq $SelectedReport)
     {
         $FailureReason =
             "No new or modified HPIA JSON report could be validated for this execution."
@@ -2268,12 +1507,6 @@ Write-Log `
     # ========================================================
     # Select Newest Report
     # ========================================================
-
-    $SelectedReport =
-        $ChangedReports |
-            Sort-Object AnalyzedAt -Descending |
-            Select-Object -First 1
-
 
     $ReportPath =
         $SelectedReport.File.FullName
@@ -3033,7 +2266,7 @@ catch
         $_.Exception.Message
 
 
-    if ($LogFile)
+    if ($Script:LoggerInitialized)
     {
         Write-Log `
             -Message "Unhandled error: $FailureReason" `
@@ -3093,9 +2326,8 @@ catch
     }
     else
     {
-        Write-Host ""
-        Write-Host "ERROR: $FailureReason" `
-            -ForegroundColor Red
+        Write-PreLogConfigurationError `
+            -Message "Unhandled startup error: $FailureReason"
     }
 
 
@@ -3123,7 +2355,7 @@ finally
     }
 
 
-    if ($LogFile)
+    if ($Script:LoggerInitialized)
     {
         $SummaryHPIAExitCode =
             if ($null -eq $HPIAExitCode) { "" } else { [string]$HPIAExitCode }

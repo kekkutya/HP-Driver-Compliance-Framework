@@ -197,16 +197,21 @@ jobs:
       - name: Verify release scripts
         shell: pwsh
         run: |
-          $versionedScriptPaths = @(
+          $powerShellScriptPaths = @(
               "src\HP-DCF\SupportFiles\Automation\DriverEvaluator.ps1",
               "src\HP-DCF\SupportFiles\Automation\DriverDeployer.ps1",
+              "src\HP-DCF\SupportFiles\Automation\HPIALifecycle.psm1",
+              "src\HP-DCF\SupportFiles\Automation\HPDCFLogging.psm1",
+              "src\HP-DCF\SupportFiles\Automation\HPDCFScheduling.psm1",
+              "src\HP-DCF\SupportFiles\Automation\HPDCFConfiguration.psm1",
+              "src\HP-DCF\SupportFiles\Automation\HPDCFStateManagement.psm1",
               "src\HP-DCF\Invoke-AppDeployToolkit.ps1",
               "src\HP-DCF\SupportFiles\DriverDeployment\Invoke-AppDeployToolkit.ps1"
           )
 
-          foreach ($path in $versionedScriptPaths) {
+          foreach ($path in $powerShellScriptPaths) {
               if (-not (Test-Path -LiteralPath $path -PathType Leaf)) {
-                  throw "Versioned PowerShell script not found: $path"
+                  throw "PowerShell script not found: $path"
               }
 
               $bytes = [System.IO.File]::ReadAllBytes($path)
@@ -217,7 +222,7 @@ jobs:
                   $bytes[1] -ne 0xBB -or
                   $bytes[2] -ne 0xBF
               ) {
-                  throw "Versioned PowerShell script is not UTF-8 with BOM: $path"
+                  throw "PowerShell script is not UTF-8 with BOM: $path"
               }
 
               Write-Host "UTF-8 BOM verified: $path"
@@ -332,8 +337,15 @@ jobs:
                   throw "Expected $($target.Name) AppVersion [$version] was not found in $path"
               }
 
+              $expectedScriptVersion =
+                  "AppScriptVersion = '$version'"
+
+              if (-not $content.Contains($expectedScriptVersion)) {
+                  throw "Expected $($target.Name) AppScriptVersion [$version] was not found in $path"
+              }
+
               Write-Host `
-                  "$($target.Name) AppVersion verified: $version"
+                  "$($target.Name) AppVersion and AppScriptVersion verified: $version"
           }
 
       - name: Validate PowerShell entrypoints
@@ -351,6 +363,26 @@ jobs:
               @{
                   Name = "DriverDeployer"
                   Path = "src\HP-DCF\SupportFiles\Automation\DriverDeployer.ps1"
+              },
+              @{
+                  Name = "HPIA Lifecycle Module"
+                  Path = "src\HP-DCF\SupportFiles\Automation\HPIALifecycle.psm1"
+              },
+              @{
+                  Name = "HP-DCF Logging Module"
+                  Path = "src\HP-DCF\SupportFiles\Automation\HPDCFLogging.psm1"
+              },
+              @{
+                  Name = "HP-DCF Scheduling Module"
+                  Path = "src\HP-DCF\SupportFiles\Automation\HPDCFScheduling.psm1"
+              },
+              @{
+                  Name = "HP-DCF Configuration Module"
+                  Path = "src\HP-DCF\SupportFiles\Automation\HPDCFConfiguration.psm1"
+              },
+              @{
+                  Name = "HP-DCF State Management Module"
+                  Path = "src\HP-DCF\SupportFiles\Automation\HPDCFStateManagement.psm1"
               },
               @{
                   Name = "DriverDeployment PSADT"
@@ -555,6 +587,11 @@ jobs:
               -Force
 
           Copy-Item `
+              -LiteralPath "CHANGELOG.md" `
+              -Destination $packageRoot `
+              -Force
+
+          Copy-Item `
               -LiteralPath "version.json" `
               -Destination $packageRoot `
               -Force
@@ -576,6 +613,7 @@ jobs:
               -Force
 
           $requiredPackageFiles = @(
+              "$packageRoot\CHANGELOG.md",
               "$packageRoot\LICENSE",
               "$packageRoot\NOTICE.md",
               "$packageRoot\licenses\PSAppDeployToolkit-LGPL-3.0.txt",
@@ -590,6 +628,22 @@ jobs:
           foreach ($path in $requiredPackageFiles) {
               if (-not (Test-Path -LiteralPath $path -PathType Leaf)) {
                   throw "Required license file missing from release package: $path"
+              }
+          }
+
+          $requiredRuntimeFiles = @(
+              "$packageRoot\HP-DCF\SupportFiles\Automation\DriverEvaluator.ps1",
+              "$packageRoot\HP-DCF\SupportFiles\Automation\DriverDeployer.ps1",
+              "$packageRoot\HP-DCF\SupportFiles\Automation\HPIALifecycle.psm1",
+              "$packageRoot\HP-DCF\SupportFiles\Automation\HPDCFLogging.psm1",
+              "$packageRoot\HP-DCF\SupportFiles\Automation\HPDCFScheduling.psm1",
+              "$packageRoot\HP-DCF\SupportFiles\Automation\HPDCFConfiguration.psm1",
+              "$packageRoot\HP-DCF\SupportFiles\Automation\HPDCFStateManagement.psm1"
+          )
+
+          foreach ($path in $requiredRuntimeFiles) {
+              if (-not (Test-Path -LiteralPath $path -PathType Leaf)) {
+                  throw "Required HP-DCF runtime file missing from release package: $path"
               }
           }
 
