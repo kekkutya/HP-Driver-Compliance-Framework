@@ -10,6 +10,8 @@
   <a href="https://learn.microsoft.com/powershell/"><img src="https://img.shields.io/badge/PowerShell-5.1%2B-5391FE?logo=powershell&logoColor=white" alt="PowerShell 5.1+"></a>
 </p>
 
+> **Independent project:** HP Driver Compliance Framework (HP-DCF) is an independently developed project and is not affiliated with, endorsed by, sponsored by, or supported by HP Inc. “HP” identifies the endpoints this framework manages and the HP-published tools it uses; HP-DCF is not an official HP product.
+
 # HP Driver Compliance Framework
 
 The **HP Driver Compliance Framework (HP-DCF)** is a Windows endpoint automation framework for controlled evaluation and deployment of HP driver, software, firmware, and accessory updates.
@@ -102,6 +104,6 @@ For a minimal Pilot installation and first-run walkthrough, see the [Quick Start
 
 Except where otherwise noted, original HP-DCF source code and documentation are licensed under the [MIT License](LICENSE).
 
-HP-DCF includes and redistributes third-party components, including PSAppDeployToolkit and PSAppDeployToolkit.WinGet, under their respective licenses. HP Client Management Script Library (HP CMSL) and HP Image Assistant (HPIA) are obtained separately from HP-supported sources and are not redistributed by HP-DCF.
+HP-DCF includes and redistributes third-party components, including PSAppDeployToolkit and PSAppDeployToolkit.WinGet, under their respective licenses. HP Client Management Script Library (HP CMSL) and HP Image Assistant (HPIA) are obtained separately from HP when needed and are not bundled in HP-DCF releases.
 
 See [Third-Party Notices](NOTICE.md) for component, license, attribution, and dependency details.
